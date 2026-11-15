@@ -60,9 +60,10 @@ BELOW_ZERO = re.compile(r"^(\w+) account \S+ would go below zero \(balance (-\d+
 # trust_draw_owner's refusal (migrations 0016 and 0017) names the owner's account by its id too.
 # Drawing everything from an account holding less than its reserve asks for a negative amount.
 NUMBER = r"(-?\d+(?:\.\d+)?)"
+# Since migration 20261116000200 it names what the account owes the company back, when it does.
 TOO_MUCH = re.compile(
     rf"^{NUMBER} is available to draw from \S+ \(its balance less a reserve of {NUMBER} and"
-    rf" unpaid bills of {NUMBER}\); {NUMBER} is too much$"
+    rf" unpaid bills of {NUMBER}(?:; {NUMBER} owed back to the company)?\); {NUMBER} is too much$"
 )
 # trust_withdraw_pmc_fees' refusals (migration 0059) name the fee account and request key.
 FEES_TOO_MUCH = re.compile(rf"^{NUMBER} of the company's fees is in \S+; {NUMBER} is too much$")
@@ -109,10 +110,13 @@ def refusal(error: psycopg.Error) -> str:
         return "that day is in a period already reconciled and closed: date it in the next open one"
     draw = TOO_MUCH.match(text)
     if draw is not None:
-        available, reserve, unpaid, asked = draw.groups()
-        held = f"the {dollars(reserve)} reserve"
+        available, reserve, unpaid, owed, asked = draw.groups()
+        kept = [f"the {dollars(reserve)} reserve"]
         if Decimal(unpaid) > 0:
-            held += f" and {dollars(unpaid)} of unpaid bills"
+            kept.append(f"{dollars(unpaid)} of unpaid bills")
+        if owed is not None:
+            kept.append(f"{dollars(owed)} owed back to the company")
+        held = ", ".join(kept[:-1]) + f" and {kept[-1]}" if len(kept) > 1 else kept[0]
         if Decimal(available) == 0:
             return f"nothing is available to draw: what the account holds is kept for {held}"
         return (

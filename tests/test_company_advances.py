@@ -32,7 +32,7 @@ from helpers import (
     post,
 )
 
-from pms.api import rent
+from pms.api import payables, rent
 
 DAY = timedelta(days=1)
 TODAY = datetime.now(UTC).date()
@@ -335,6 +335,84 @@ def test_a_repayment_never_takes_the_owner_below_zero(app_conn, books):
 
     with pytest.raises(psycopg.errors.CheckViolation, match="below zero"):
         books.repay(app_conn, "r-1", "10.00")
+
+
+def test_a_draw_holds_back_what_the_owner_owes_the_company(conn, app_conn, books):
+    # GitHub issue #20 (migration 20261116000200): the company's cover stays in the account until
+    # the owner pays it back, as unpaid bills do.
+    books.bounce(cover=uuid.uuid4())
+    conn.execute(
+        "SELECT trust_record_owner_contribution(%s, %s, 'in-1', 500.00, now(), NULL)",
+        (books.pmc.pmc_id, books.owner),
+    )
+
+    with (
+        pytest.raises(
+            psycopg.errors.CheckViolation,
+            match=r"390\.00 is available to draw from \S+ \(its balance less a reserve of 0 and"
+            r" unpaid bills of 0; 110\.00 owed back to the company\); 390\.01 is too much",
+        ),
+        acting_as(app_conn, books.staff),
+    ):
+        draw_owner(app_conn, books.pmc.pmc_id, books.owner, "draw-2", "390.01", datetime.now(UTC))
+    with acting_as(app_conn, books.staff):
+        assert draw_owner(
+            app_conn, books.pmc.pmc_id, books.owner, "draw-3", None, datetime.now(UTC)
+        ) == Decimal("390.00")
+    assert balance(conn, books.owner) == Decimal("110.00") == books.owed()
+    # Nothing more to draw until it is repaid; the repayment takes it and leaves nothing behind.
+    with pytest.raises(psycopg.errors.CheckViolation, match="0 is available to draw"):
+        draw_owner(app_conn, books.pmc.pmc_id, books.owner, "draw-4", None, datetime.now(UTC))
+    books.repay(app_conn, "r-1", "110.00")
+    assert balance(conn, books.owner) == Decimal("0.00")
+    assert set(bank_sums(conn, books.pmc.pmc_id).values()) == {Decimal(0)}
+
+
+def test_the_owners_page_and_the_draw_day_hold_back_what_is_owed_to_the_company(conn, books):
+    books.bounce(cover=uuid.uuid4())
+    conn.execute(
+        "SELECT trust_record_owner_contribution(%s, %s, 'in-1', 500.00, now(), NULL)",
+        (books.pmc.pmc_id, books.owner),
+    )
+    conn.execute(
+        "INSERT INTO trust_owner_draw_settings (pmc_id, draw_day) VALUES (%s, 1)",
+        (books.pmc.pmc_id,),
+    )
+
+    [shown] = payables.owner_money(conn, books.pmc.pmc_id, owner=books.pmc.owners[0].owner_id)
+    assert (shown.balance, shown.owed_to_company, shown.available) == ("500.00", "110.00", "390.00")
+    run = conn.execute(
+        "SELECT trust_prepare_owner_draws(%s, %s)", (books.pmc.pmc_id, TODAY)
+    ).fetchone()[0]
+    assert conn.execute(
+        "SELECT ledger_account_id, amount FROM trust_draw_run_lines WHERE run_id = %s", (run,)
+    ).fetchall() == [(books.owner, Decimal("390.00"))]
+
+
+def test_an_account_owing_the_company_more_than_it_holds_shows_nothing_available(conn, books):
+    books.bounce(cover=uuid.uuid4())
+    conn.execute(
+        "SELECT trust_record_owner_contribution(%s, %s, 'in-1', 60.00, now(), NULL)",
+        (books.pmc.pmc_id, books.owner),
+    )
+    conn.execute(
+        "INSERT INTO trust_owner_draw_settings (pmc_id, draw_day) VALUES (%s, 1)",
+        (books.pmc.pmc_id,),
+    )
+
+    [shown] = payables.owner_money(conn, books.pmc.pmc_id, owner=books.pmc.owners[0].owner_id)
+    assert (shown.balance, shown.available) == ("60.00", "0.00")
+    run = conn.execute(
+        "SELECT trust_prepare_owner_draws(%s, %s)", (books.pmc.pmc_id, TODAY)
+    ).fetchone()[0]
+    assert (
+        conn.execute(
+            "SELECT count(*) FROM trust_draw_run_lines"
+            " WHERE run_id = %s AND ledger_account_id = %s",
+            (run, books.owner),
+        ).fetchone()[0]
+        == 0
+    )
 
 
 @pytest.mark.parametrize(

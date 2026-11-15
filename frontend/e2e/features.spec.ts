@@ -3454,9 +3454,17 @@ test("the company covers an owner's shortfall when a payment bounces, and the ow
   // The owner's page says what they owe the company; staff take it back once the owner sends money.
   const account = await ownerProperty(page, "Demo Owner A", "Cedar House");
   await expect(account.getByRole("cell").nth(2)).toHaveText("$0.00");
-  const owes = "Cedar House owes the company $110.00: it covered the account when a payment bounced and the account was short.";
+  const owes = "Cedar House owes the company $110.00: it covered the account when a payment bounced and the account was short. Draws keep it back until it is repaid.";
   await expect(page.getByRole("main")).toContainText(owes);
   await recordContribution(page, "Demo Owner A", "Cedar House", "200.00");
+  // Draws hold back what the owner owes the company (GitHub issue #20): Available is the cash
+  // less the reserve, the unpaid bills and the $110.00.
+  const cells = (await ownerProperty(page, "Demo Owner A", "Cedar House")).getByRole("cell");
+  await expect(cells.nth(2)).toHaveText("$200.00");
+  const kept = async (n: number) => Number((await cells.nth(n).textContent())!.replace(/[$,()]/g, ""));
+  const left = Math.max(200 - (await kept(3)) - (await kept(4)) - 110, 0);
+  await expect(cells.nth(5)).toHaveText(DOLLARS.format(left));
+  await page.getByRole("tab", { name: "Financials", exact: true }).click();
   await page.getByRole("button", { name: "Take repayment" }).click();
   const repaying = page.getByRole("dialog", { name: "Take repayment" });
   await expect(repaying).toContainText("Owed to the company: $110.00");

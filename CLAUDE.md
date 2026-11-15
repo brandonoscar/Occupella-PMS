@@ -658,7 +658,8 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   terms differ take none until they agree; migration 0115, q044; staff set every owner's terms at
   once from the property's Set terms, `every_owner`);
   `trust_post_leasing_fee` once per lease; `trust_draw_owner` pays out the balance above the
-  reserve and unpaid bills, once per request key. All at READ COMMITTED.
+  reserve, unpaid bills and what the account owes the company back (below), once per request
+  key. All at READ COMMITTED.
 - Owners' fees (migration 0082, the founder's review q049 to q051): a company may have the
   nightly run take last month's management fees by itself from a day of the month
   (`trust_management_fee_settings`: append-only, the latest row holding, naming who changed it;
@@ -975,11 +976,13 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   exactly zero (`trust_company_advances`). The owner owes it back (`trust_company_advance_owed`,
   on their page and portal) until staff who hold disburse take it from their account into the
   company's fee account, never more than is owed (`trust_repay_company_advance`,
-  `trust_company_advance_repayments`); draws don't hold it back. No charge is matched to an
-  advance. What a refund or a part return leaves an owner short is covered the same way
-  (`trust_cover_take_back`, migration 20261116000100: the advance kept under the refund's key, or
-  the payment's for a return, checked at commit to take the account to exactly zero). Append-only,
-  audited; the AI role reads both tables.
+  `trust_company_advance_repayments`). Draws hold it back as they hold unpaid bills (migration
+  20261116000200): `trust_draw_owner` refuses a draw past it, and what the owners page, Pay
+  owners, the Dashboard and `trust_prepare_owner_draws` show as available leaves it out, never
+  below zero. No charge is matched to an advance. What a refund or a part return leaves an owner
+  short is covered the same way (`trust_cover_take_back`, migration 20261116000100: the advance
+  kept under the refund's key, or the payment's for a return, checked at commit to take the
+  account to exactly zero). Append-only, audited; the AI role reads both tables.
 - Recurring bills: a bill that comes every month (`trust_recurring_bills`: vendor, owner's
   property account, amount, day of the month 1 to 28, first day; an end row stops it).
   `trust_enter_recurring_bills` enters each month's bill through a day, under the vendor
@@ -1265,8 +1268,9 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   by check with its number or ACH, with a receipt) and void bills, ask an owner for what a Short
   bill needs, run recurring bills, record owner draws and contributions, and take management and
   leasing fees, each through its `trust_*` write path. What the owners page shows as available
-  is what a draw of everything takes: the balance less the reserve and the unpaid bills, which
-  it counts as `trust_unpaid_bills` does (the app may not call it). Draws and contributions
+  is what a draw of everything takes: the balance less the reserve, the unpaid bills, which
+  it counts as `trust_unpaid_bills` does (the app may not call it), and what is owed back to the
+  company. Draws and contributions
   carry a request id the page makes, so a retry pays nothing twice; Pay owners keys each draw by
   its run and account. How a payout left trust (`trust_payout_methods`, migration 0068: check or
   EFT, once per owner draw or bill paid of the PMC, append-only) describes money already moved.

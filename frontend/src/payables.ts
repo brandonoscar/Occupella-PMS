@@ -332,12 +332,13 @@ export function ownerFeeSummary(kind: OwnerFeeKind, amount: string, property: st
 
 // What an owner owes the company back, account by account (docs/edge-cases.md M-060): the
 // company's cover of a shortfall when a payment bounced, less what was repaid. Only those owing.
+// A draw holds it back as it holds unpaid bills (migration 20261116000200), so Available is less.
 export function owedToCompany(accounts: OwnerMoney[]): OwnerMoney[] {
   return accounts.filter((a) => Number(a.owed_to_company ?? "0") > 0);
 }
 
 export function owedLine(account: OwnerMoney): string {
-  return `${account.property} owes the company ${money(account.owed_to_company ?? "0")}: it covered the account when a payment bounced and the account was short.`;
+  return `${account.property} owes the company ${money(account.owed_to_company ?? "0")}: it covered the account when a payment bounced and the account was short. Draws keep it back until it is repaid.`;
 }
 
 // An owner's income statement from the first of the year through today (UTC), as a PDF: every

@@ -229,7 +229,7 @@ describe("owed to the company", () => {
     const older = { ...ACCOUNT, account: "a3", owed_to_company: undefined };
     expect(owedToCompany([ACCOUNT, none, older]).map((a) => a.account)).toEqual(["a1"]);
     expect(owedLine(ACCOUNT)).toBe(
-      "Property 1 owes the company $110.00: it covered the account when a payment bounced and the account was short.",
+      "Property 1 owes the company $110.00: it covered the account when a payment bounced and the account was short. Draws keep it back until it is repaid.",
     );
   });
 });

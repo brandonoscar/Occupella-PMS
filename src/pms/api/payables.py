@@ -1718,7 +1718,8 @@ class OwnerMoney(BaseModel):
     balance: str
     reserve: str
     unpaid_bills: str
-    # What a draw may take today: the balance less the reserve and unpaid bills, at least 0.
+    # What a draw may take today: the balance less the reserve, the unpaid bills and what it owes
+    # the company back (owed_to_company; migration 20261116000200), at least 0.
     available: str
     has_agreement: bool
     # How the owner is paid (a check unless they chose ACH; src/pms/api/payouts.py), and whether
@@ -1817,7 +1818,7 @@ def owner_money(
             balance=cents(row[6]),
             reserve=cents(row[7]),
             unpaid_bills=cents(row[8]),
-            available=cents(max(row[6] - row[7] - row[8], Decimal(0))),
+            available=cents(max(row[6] - row[7] - row[8] - row[12], Decimal(0))),
             has_agreement=row[9],
             payout_method=row[10],
             bank_on_file=row[11],
@@ -2176,12 +2177,12 @@ class OwnerPaid(BaseModel):
 @router.post("/draws/batch", status_code=201)
 def pay_owners(session: Staff, conn: Conn, run: PayOwners) -> list[OwnerPaid]:
     """Pay owners (Buildium's owner draw): a draw from each property account chosen, each at
-    most what it has available (the balance less the reserve and unpaid bills), all of them or
-    none, each recorded with how it was sent. Sent again, it pays nothing twice. A refusal
-    names the owner and property it is about. With output "file", the PMS writes their files
-    too: an ACH file for those paid by ACH, checks for those paid by check (one to each owner,
-    numbered on from the account's next). Paying the draws prepared on the draw day approves
-    them."""
+    most what it has available (the balance less the reserve, unpaid bills and what it owes the
+    company back), all of them or none, each recorded with how it was sent. Sent again, it pays
+    nothing twice. A refusal names the owner and property it is about. With output "file", the
+    PMS writes their files too: an ACH file for those paid by ACH, checks for those paid by check
+    (one to each owner, numbered on from the account's next). Paying the draws prepared on the
+    draw day approves them."""
     not_after_today(conn, session.pmc_id, run.on)
     chosen = [payout.account for payout in run.payouts]
     if len(set(chosen)) != len(chosen):

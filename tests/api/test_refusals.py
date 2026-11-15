@@ -75,6 +75,27 @@ def test_a_draw_over_what_is_available_says_how_much_is_and_why():
     )
 
 
+def test_a_draw_over_what_is_available_names_what_is_owed_back_to_the_company():
+    # Since migration 20261116000200 a draw holds back what the account owes the company.
+    def said(unpaid, available="0.00"):
+        return refusal(
+            psycopg.errors.CheckViolation(
+                f"trust: {available} is available to draw from pgla_1 (its balance less a reserve"
+                f" of 200.00 and unpaid bills of {unpaid}; 110.00 owed back to the company);"
+                " 50.00 is too much"
+            )
+        )
+
+    assert said("0") == (
+        "nothing is available to draw: what the account holds is kept for the $200.00 reserve"
+        " and $110.00 owed back to the company"
+    )
+    assert said("75.50", "20.00") == (
+        "only $20.00 is available to draw (the balance less the $200.00 reserve, $75.50 of unpaid"
+        " bills and $110.00 owed back to the company); $50.00 is more than that"
+    )
+
+
 def test_the_last_admin_refusal_says_what_to_do_not_whose_id():
     error = psycopg.errors.CheckViolation(
         "trust: staff member 3f1c2b9a-0000-4000-8000-000000000001 is the PMC's last admin"
