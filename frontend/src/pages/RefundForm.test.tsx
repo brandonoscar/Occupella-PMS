@@ -104,7 +104,7 @@ describe("Refund on a payment's row", () => {
 
 describe("an owner's payments online", () => {
   function serve(answer: unknown, status = 200) {
-    const fetch = vi.fn(async () => new Response(JSON.stringify(answer), {
+    const fetch = vi.fn(async (_path: string) => new Response(JSON.stringify(answer), {
       status, headers: { "Content-Type": "application/json" },
     }));
     vi.stubGlobal("fetch", fetch);
