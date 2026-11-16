@@ -25,7 +25,7 @@ import psycopg
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel
 
-from pms import backups
+from pms import backups, connect, payments
 from pms.api import (
     disputes,
     drafts,
@@ -45,6 +45,7 @@ from pms.api import (
     vendors,
 )
 from pms.api.deps import Conn, Staff
+from pms.api.payment_keys import is_admin
 
 router = APIRouter(prefix="/api/today")
 
@@ -230,6 +231,42 @@ def autopays_moved(conn: psycopg.Connection[Any], pmc_id: UUID, day: date) -> li
     ]
 
 
+class PayoutBank(BaseModel):
+    bank_account_id: UUID
+    bank_account: str
+    # "doesn't match": Stripe pays out to another bank account than this trust account;
+    # "unknown": Stripe didn't show where it pays out, or the trust account's own last four
+    # isn't on file.
+    standing: str
+    payout_last4: str | None
+    bank_last4: str | None
+
+
+def payout_banks(conn: psycopg.Connection[Any], pmc_id: UUID) -> list[PayoutBank]:
+    """Each operating trust bank account whose connected Stripe account doesn't pay out to it,
+    or isn't known to: it takes no payment online until it does (docs/edge-cases.md P-169)."""
+    found = []
+    for bank in payments.operating_banks(conn, pmc_id):
+        connection = connect.connection_of(conn, pmc_id, bank)
+        if connection is None or connection.payout_ok:
+            continue
+        name = conn.execute(
+            "SELECT display_name FROM trust_bank_accounts WHERE id = %s", (bank,)
+        ).fetchone()
+        assert name is not None
+        known = connection.payout_last4 is not None and connection.bank_last4 is not None
+        found.append(
+            PayoutBank(
+                bank_account_id=bank,
+                bank_account=name[0],
+                standing="doesn't match" if known else "unknown",
+                payout_last4=connection.payout_last4,
+                bank_last4=connection.bank_last4,
+            )
+        )
+    return found
+
+
 class RentNotPosted(BaseModel):
     # The last day a rent run ran for (the nightly run's or an admin's Run rent now), or None.
     last_posted_on: date | None
@@ -311,6 +348,9 @@ class Today(BaseModel):
     untrusted_proxies: list[str] = []
     # Admins only. Staff members to invite again, waiting for a second admin (U-015).
     staff_invites_waiting: list[staff_invites.Waiting] = []
+    # To an admin: trust bank accounts whose Stripe account pays out elsewhere, or isn't known
+    # to pay out to them, so they take no payment online (P-169).
+    payout_banks: list[PayoutBank] = []
 
 
 # The leases named as the rent page names them: property, unit and every tenant on it.
@@ -513,6 +553,7 @@ def today(
         move_out_notices=notices_given(conn, session.pmc_id, day),
         autopays_moved=autopays_moved(conn, session.pmc_id, day),
         part_disputes=disputes.part_disputes(conn, session.pmc_id),
+        payout_banks=payout_banks(conn, session.pmc_id) if is_admin(conn, session) else [],
         messages_waiting=[t for t in messages.threads(conn, session.pmc_id) if t.waiting],
         drafts_waiting=[
             drafts.row_of(d) for d in drafts.drafts_of(conn, session.pmc_id, show="waiting")[0]

@@ -1026,6 +1026,39 @@ def seal_keys(row: UUID, secret_key: str, webhook_secret: str, key: bytes) -> tu
     )
 
 
+# A company's operating trust bank accounts, oldest first: each Stripe account pays out to one.
+OPERATING_BANKS = (
+    "SELECT id FROM trust_bank_accounts WHERE pmc_id = %s AND kind = 'operating'"
+    " ORDER BY created_at, id"
+)
+# The trust bank account an admin chose for the company's Stripe keys to pay out to (P-034).
+KEYS_BANK = (
+    "SELECT bank_account_id FROM trust_payment_key_banks WHERE pmc_id = %s"
+    " ORDER BY created_at DESC, id DESC LIMIT 1"
+)
+
+# Why a trust bank account takes no payment online, in a word the portals show as "off": no
+# Stripe account takes its payments (Connect has none for it, or the company's Stripe keys pay out
+# to another), or Stripe pays out to another bank account than it (docs/edge-cases.md P-034,
+# P-169). "off": nothing takes payments online at all.
+BankWhy = Literal["off", "no stripe account", "payout bank doesn't match"]
+
+
+def operating_banks(conn: psycopg.Connection[Any], pmc_id: UUID) -> list[UUID]:
+    return [row[0] for row in conn.execute(OPERATING_BANKS, (pmc_id,)).fetchall()]
+
+
+def keys_bank(conn: psycopg.Connection[Any], pmc_id: UUID) -> UUID | None:
+    """The trust bank account one Stripe account's keys (the company's own, or the server's) pay
+    out to: the company's only operating account, else the one an admin chose; None when it has
+    several and chose none."""
+    banks = operating_banks(conn, pmc_id)
+    if len(banks) == 1:
+        return banks[0]
+    row = conn.execute(KEYS_BANK, (pmc_id,)).fetchone()
+    return None if row is None or row[0] not in banks else UUID(str(row[0]))
+
+
 def many_companies(conn: psycopg.Connection[Any]) -> bool:
     """Whether the database holds more than one company."""
     row = conn.execute("SELECT count(*) FROM (SELECT 1 FROM trust_pmcs LIMIT 2) AS two").fetchone()
@@ -1093,11 +1126,37 @@ class Resolver:
             return self.server
         return None if many_companies(conn) else self.server
 
-    def for_pmc(self, conn: psycopg.Connection[Any], pmc_id: UUID) -> Partner | None:
+    def keys_partner(self, conn: psycopg.Connection[Any], pmc_id: UUID) -> Partner | None:
+        """The company's own keys, else the server's partner where it serves the company."""
         own = self.own(conn, pmc_id)
         if own is False:
             return None
         return own if own is not None else self.server_for(conn)
+
+    def for_pmc(self, conn: psycopg.Connection[Any], pmc_id: UUID) -> Partner | None:
+        """Whether, and through what, the company takes any payment online: what Settings shows.
+        Each payment goes through its trust bank account's partner (`for_bank`)."""
+        return self.keys_partner(conn, pmc_id)
+
+    def for_bank(
+        self, conn: psycopg.Connection[Any], pmc_id: UUID, bank_id: UUID | None
+    ) -> Partner | None:
+        """The partner taking the payments whose money goes to a trust bank account. One Stripe
+        account pays out to one bank account, so keys (the company's own, or the server's) take
+        only the payments of the bank account they pay out to (`keys_bank`); the fake partner,
+        which moves no money, takes any."""
+        partner = self.keys_partner(conn, pmc_id)
+        if partner is None or partner.name == "fake":
+            return partner
+        return partner if bank_id is not None and keys_bank(conn, pmc_id) == bank_id else None
+
+    def why_bank(
+        self, conn: psycopg.Connection[Any], pmc_id: UUID, bank_id: UUID | None
+    ) -> BankWhy | None:
+        """Why the bank account's payments take none online, or None when they do."""
+        if self.for_bank(conn, pmc_id, bank_id) is not None:
+            return None
+        return "off" if self.keys_partner(conn, pmc_id) is None else "no stripe account"
 
     def name_for(self, conn: psycopg.Connection[Any], pmc_id: UUID) -> str | None:
         partner = self.for_pmc(conn, pmc_id)

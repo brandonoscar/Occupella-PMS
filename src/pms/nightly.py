@@ -64,6 +64,7 @@ from pms import (
     payments,
     schema,
 )
+from pms.api import connect as connect_api
 from pms.api import payables, rent
 
 log = logging.getLogger("pms.nightly")
@@ -161,8 +162,14 @@ def run_pmc(
     payments partner (its name), the autopay payments due start too, after the rent is charged
     (src/pms/autopay.py); they go to the partner once this commits."""
     with conn.transaction():
-        # The company's partner now and the account it acts for (P-065), asked before anything
-        # here takes a lock: autopays saved at another account stop before any payment starts.
+        # What Stripe says of each connected account now, and where it pays out (P-169), then
+        # each trust bank account's partner and the account it acts for (P-034, P-065), asked
+        # before anything here takes a lock: autopays saved at another account stop before any
+        # payment starts, and a bank account Stripe pays out elsewhere for starts none.
+        by_bank: autopay_homes.ByBank | None = None
+        if isinstance(partner, payments.Resolver):
+            connect_api.refresh_all(conn, connect.platform_of(partner), pmc_id)
+            by_bank = autopay_homes.partners_now(conn, partner, pmc_id)
         chosen = partner.for_pmc(conn, pmc_id) if isinstance(partner, payments.Resolver) else None
         account = autopay_homes.account_of(chosen)
         # First, each fixed-term lease that ran out with no renewal signed goes month to month
@@ -201,8 +208,18 @@ def run_pmc(
         prepaid = rent.use_prepaid_by_itself(conn, pmc_id, day)
         # The company's partner: its own keys, else the server's.
         name = partner.name_for(conn, pmc_id) if isinstance(partner, payments.Resolver) else partner
-        moved = autopay_homes.stop_moved(conn, pmc_id, chosen, account, day, sending, public_url)
-        started = autopay.start_due(conn, pmc_id, day, name, sending, public_url)
+        moved = autopay_homes.stop_moved(
+            conn, pmc_id, chosen, account, day, sending, public_url, by_bank
+        )
+        started = autopay.start_due(
+            conn,
+            pmc_id,
+            day,
+            name,
+            sending,
+            public_url,
+            by_bank=None if by_bank is None else autopay_homes.names_of(by_bank),
+        )
         written = notices.write_scheduled(conn, pmc_id, day, public_url) if sending else None
         # Backups that stopped (H-031): each admin emailed, once a day, while email goes out.
         told = backups.alert_if_stale(conn, pmc_id, day, public_url) if sending else 0

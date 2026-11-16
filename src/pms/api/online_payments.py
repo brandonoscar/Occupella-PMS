@@ -64,8 +64,41 @@ def partner_of(
     request: Request, conn: psycopg.Connection[Any], pmc_id: UUID
 ) -> payments.Partner | None:
     """The partner a company's payments go through: its own Stripe account once an admin entered
-    its keys (src/pms/api/payment_keys.py), else the server's."""
+    its keys (src/pms/api/payment_keys.py), else the server's, or a Stripe account connected for
+    one of its trust bank accounts: whether it takes any payment online. Each payment goes
+    through its own trust bank account's (`partner_for_bank`)."""
     return resolver_of(request).for_pmc(conn, pmc_id)
+
+
+def partner_for_bank(
+    request: Request, conn: psycopg.Connection[Any], pmc_id: UUID, bank_id: UUID | None
+) -> payments.Partner | None:
+    """The partner taking the payments whose money goes to a trust bank account: the Stripe
+    account connected for it, or the keys that pay out to it (docs/edge-cases.md P-034)."""
+    return resolver_of(request).for_bank(conn, pmc_id, bank_id)
+
+
+def lease_bank(
+    conn: psycopg.Connection[Any], pmc_id: UUID, lease_id: UUID, day: date
+) -> UUID | None:
+    """The trust bank account a lease's payment goes into on a day: the one holding its
+    property's owners' money; None where staff choose whose it is (several owner accounts, no
+    shares: docs/edge-cases.md P-040, P-162)."""
+    try:
+        owners = rent.owners_of(
+            conn, pmc_id, rent.lease_of(conn, pmc_id, lease_id).property_id, day, None
+        )
+    except HTTPException:
+        return None
+    return UUID(str(owners.bank))
+
+
+def partner_for_lease(
+    request: Request, conn: psycopg.Connection[Any], pmc_id: UUID, lease_id: UUID
+) -> payments.Partner | None:
+    """The partner a tenant's payment of the lease starts through today."""
+    bank = lease_bank(conn, pmc_id, lease_id, rent.today(conn, pmc_id))
+    return partner_for_bank(request, conn, pmc_id, bank)
 
 
 def server_partner(request: Request) -> payments.Partner | None:
@@ -221,12 +254,19 @@ class OnlinePayment(BaseModel):
 
 
 # Why a tenant or owner can't pay online now: the company (or its server) takes no payment
-# online, or the lease is on a payment hold. The portal says it in its own words.
-WhyNot = Literal["off", "paused"]
+# online, the lease is on a payment hold, no Stripe account takes the payments of the trust bank
+# account its money goes to, or Stripe pays out to another bank account than that one (P-034,
+# P-169). The portal says it in its own words; to the payer all but "paused" read as off.
+WhyNot = Literal["off", "paused", "no stripe account", "payout bank doesn't match"]
 OFF = "Online payments aren't available."
 PARTNER_DOWN = "We couldn't reach our payments partner. Try again in a few minutes."
 PAUSED = "Online payments are paused for this lease. Contact your property manager."
-SAID: dict[str, str] = {"off": OFF, "paused": PAUSED}
+SAID: dict[str, str] = {
+    "off": OFF,
+    "paused": PAUSED,
+    "no stripe account": OFF,
+    "payout bank doesn't match": OFF,
+}
 
 
 class PayView(BaseModel):
@@ -263,15 +303,25 @@ def why_not(
     lease_id: UUID,
     chosen: PaymentSettings,
 ) -> WhyNot | None:
-    """Why this lease takes no payment online now, or None when it does."""
-    if partner_of(request, conn, pmc_id) is None or not chosen.online:
+    """Why this lease takes no payment online now, or None when it does: off, paused, or the
+    trust bank account its money goes to taking none (no Stripe account for it, or Stripe paying
+    out elsewhere)."""
+    if not chosen.online:
         return "off"
     day = rent.today(conn, pmc_id)
+    bank = lease_bank(conn, pmc_id, lease_id, day)
+    word = (
+        resolver_of(request).why_bank(conn, pmc_id, bank)
+        if bank is not None
+        else "off"
+        if partner_of(request, conn, pmc_id) is None
+        else None
+    )
+    if word == "off":
+        return "off"  # nothing takes payments online at all: before a hold
     if conn.execute(rent.IN_FORCE, {"pmc": pmc_id, "lease": lease_id, "day": day}).fetchone():
         return "paused"
-    if not placed(conn, pmc_id, lease_id, day):
-        return "off"
-    return None
+    return "off" if bank is None else word
 
 
 def placed(conn: psycopg.Connection[Any], pmc_id: UUID, lease_id: UUID, day: date) -> bool:
@@ -341,7 +391,7 @@ def checkout(session: Tenant, conn: Conn, request: Request, lease_id: UUID, body
     payer = tenant.still_on(conn, session, lease_id)
     chosen, _ = settings_of(conn, session.pmc_id)
     reason = why_not(conn, request, session.pmc_id, lease_id, chosen)
-    partner = partner_of(request, conn, session.pmc_id)
+    partner = partner_for_lease(request, conn, session.pmc_id, lease_id)
     if reason is not None or partner is None:
         raise HTTPException(409, SAID[reason] if reason else OFF)
     fee = fee_for(chosen, body.amount)

@@ -16,6 +16,7 @@ it is (down, or keys refused), nothing of its own kind is stopped or noted that 
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
 from typing import Any, Literal
@@ -37,6 +38,29 @@ def account_of(partner: Any) -> str | None:
     except payments.PartnerFailed as failed:
         log.warning("the payments partner didn't say which account it acts for: %s", failed)
         return None
+
+
+# Each operating trust bank account's partner now, and the account it acts for (None when it
+# can't say): one Stripe account pays out to one bank account, so each autopay is weighed against
+# its own lease's bank account's (docs/edge-cases.md P-034).
+ByBank = Mapping[UUID, tuple[Any, str | None]]
+
+
+def partners_now(
+    conn: psycopg.Connection[Any], resolver: payments.Resolver, pmc_id: UUID
+) -> dict[UUID, tuple[Any, str | None]]:
+    """Each of the company's operating trust bank accounts' partner and its account, asked once
+    each (before a run takes a lock)."""
+    found: dict[UUID, tuple[Any, str | None]] = {}
+    for bank in payments.operating_banks(conn, pmc_id):
+        partner = resolver.for_bank(conn, pmc_id, bank)
+        found[bank] = (partner, account_of(partner))
+    return found
+
+
+def names_of(by_bank: ByBank) -> dict[UUID, str | None]:
+    """Each bank account's partner's name, as autopay.start_due takes them."""
+    return {bank: None if p is None else p.name for bank, (p, _) in by_bank.items()}
 
 
 def note(
@@ -75,24 +99,36 @@ def stop_moved(
     day: date,
     sending: bool = False,
     public_url: str = "",
+    by_bank: ByBank | None = None,
 ) -> Moved:
     """Stops each of the company's autopays that `partner`, the company's partner now, can't
     charge, emailing its tenant while the server sends email: one saved through another kind of
     partner (the company's own keys before it connected through Stripe Connect, say), and one
     saved through this kind at another account than `account`, the one it acts for now; notes
     `account` for one with none noted yet. Without a partner nothing stops, and without its
-    account only the first kind do."""
+    account only the first kind do. With `by_bank`, each autopay is weighed against the partner
+    and account of the trust bank account its lease's money goes to today (P-034); one whose
+    bank account has no partner now is left as it is."""
     done = Moved()
     if partner is None:
         return done
+    here = account
     homes = dict(
         conn.execute(
             "SELECT autopay_id, partner_account FROM trust_autopay_account_homes WHERE pmc_id = %s",
             (pmc_id,),
         ).fetchall()
     )
+    from pms.api import online_payments as op  # where a lease's money goes (the API imports this)
+
     for saved in autopay.active(conn, pmc_id, day):
-        if saved.partner != partner.name:
+        mine, account = partner, here
+        if by_bank is not None:
+            bank = op.lease_bank(conn, pmc_id, saved.lease_id, day)
+            mine, account = by_bank.get(bank, (None, None)) if bank is not None else (None, None)
+            if mine is None:
+                continue
+        if saved.partner != mine.name:
             moved = True  # nothing the company pays through now charges it
         elif account is None:
             continue

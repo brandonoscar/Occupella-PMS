@@ -37,6 +37,11 @@ LONGEST = 400
 NO_DATA_KEY = "This server can't keep keys. Ask whoever runs it to set PMS_DATA_KEY."
 
 
+class KeysBank(BaseModel):
+    id: UUID
+    name: str
+
+
 class KeysView(BaseModel):
     # Whose account the company's payments go through now: its own keys, the server's partner,
     # or none (no payment online). "unreadable": it has keys of its own that don't open here;
@@ -59,6 +64,15 @@ class KeysView(BaseModel):
     # member asking may change them (an admin).
     can_keep: bool
     may_change: bool
+    # The company's operating trust bank accounts, and the one its Stripe keys (or the server's)
+    # pay out to: only that account's payments go through them (docs/edge-cases.md P-034). With
+    # one account, that one; with several, the one an admin chose, else none.
+    banks: list[KeysBank] = []
+    pays_out_to: UUID | None = None
+
+
+class PaysOutTo(BaseModel):
+    bank_account_id: UUID
 
 
 class NewKeys(BaseModel):
@@ -153,6 +167,15 @@ def view(conn: psycopg.Connection[Any], request: Request, session: Any) -> KeysV
         + refusals_said(conn, session.pmc_id),
         can_keep=can_keep,
         may_change=is_admin(conn, session),
+        banks=[
+            KeysBank(id=bank, name=name)
+            for bank, name in conn.execute(
+                "SELECT id, display_name FROM trust_bank_accounts WHERE pmc_id = %s"
+                " AND kind = 'operating' ORDER BY created_at, id",
+                (session.pmc_id,),
+            ).fetchall()
+        ],
+        pays_out_to=payments.keys_bank(conn, session.pmc_id),
     )
 
 
@@ -205,6 +228,29 @@ def save_keys(session: Staff, conn: Conn, request: Request, new: NewKeys) -> Key
         " secret_key_last4, mode) VALUES (%s, %s, %s, %s, %s, %s)",
         (row, session.pmc_id, sealed_secret, sealed_webhook, last4, mode),
     )
+    return view(conn, request, session)
+
+
+@router.post("/bank")
+def choose_bank(session: Staff, conn: Conn, request: Request, body: PaysOutTo) -> KeysView:
+    """The trust bank account the company's Stripe keys pay out to, which an admin reads from the
+    Stripe dashboard: only its payments go through them; the company's other operating accounts
+    take none online but through a Stripe account connected for each (P-034)."""
+    refuse_unless_admin(conn, session)
+    if (
+        conn.execute(
+            "SELECT 1 FROM trust_bank_accounts WHERE id = %s AND pmc_id = %s"
+            " AND kind = 'operating'",
+            (body.bank_account_id, session.pmc_id),
+        ).fetchone()
+        is None
+    ):
+        raise HTTPException(404, "no such operating trust bank account")
+    if payments.keys_bank(conn, session.pmc_id) != body.bank_account_id:
+        conn.execute(
+            "INSERT INTO trust_payment_key_banks (pmc_id, bank_account_id) VALUES (%s, %s)",
+            (session.pmc_id, body.bank_account_id),
+        )
     return view(conn, request, session)
 
 

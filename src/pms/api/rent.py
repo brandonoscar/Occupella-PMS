@@ -2018,6 +2018,9 @@ def run_rent(session: Staff, conn: Conn, run: RunRent) -> RentRunDone:
     # The company's partner now and the account it acts for, asked before the run takes a lock:
     # autopays saved at another account stop before any payment starts, as each night (P-065).
     partners = outbox.PARTNER.get()
+    by_bank = (
+        None if partners is None else autopay_homes.partners_now(conn, partners, session.pmc_id)
+    )
     chosen = None if partners is None else partners.for_pmc(conn, session.pmc_id)
     account = autopay_homes.account_of(chosen)
     # Fixed-term leases that ran out with no renewal go month to month first, as each night.
@@ -2052,6 +2055,7 @@ def run_rent(session: Staff, conn: Conn, run: RunRent) -> RentRunDone:
         today(conn, session.pmc_id),
         outbox.SENDING.get(),
         outbox.PUBLIC_URL.get(),
+        by_bank,
     )
     started = autopay.start_due(
         conn,
@@ -2060,6 +2064,7 @@ def run_rent(session: Staff, conn: Conn, run: RunRent) -> RentRunDone:
         None if partners is None else partners.name_for(conn, session.pmc_id),
         outbox.SENDING.get(),
         outbox.PUBLIC_URL.get(),
+        by_bank=None if by_bank is None else autopay_homes.names_of(by_bank),
     )
     written = (
         notices.write_scheduled(

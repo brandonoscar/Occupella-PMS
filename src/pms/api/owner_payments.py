@@ -378,6 +378,9 @@ class OwnerAccount(BaseModel):
     reserve: str
     # What brings the account back up to its reserve: none when it holds that much.
     short: str
+    # Why money can't be added to it online now, as the trust bank account it sits in says (no
+    # Stripe account for it, or Stripe paying out elsewhere), or None when it can.
+    why_not: online.WhyNot | None = None
 
 
 class OwnerPayment(BaseModel):
@@ -406,7 +409,8 @@ class OwnerPay(BaseModel):
 # The owner's property accounts of properties not archived: what each holds now and the reserve
 # of the agreement in force today (0 with none).
 ACCOUNTS = """
-SELECT a.ledger_account_id, p.display_name, b.display_name, l.balance, coalesce(g.reserve, 0)
+SELECT a.ledger_account_id, p.display_name, b.display_name, l.balance, coalesce(g.reserve, 0),
+       a.bank_account_id
 FROM trust_ledger_accounts AS a
 JOIN trust_properties AS p ON p.id = a.property_id
 JOIN trust_bank_accounts AS b ON b.id = a.bank_account_id
@@ -422,7 +426,14 @@ ORDER BY p.display_name COLLATE "C", a.ledger_account_id
 """
 
 
-def accounts_of(conn: psycopg.Connection[Any], pmc_id: UUID, owner_id: UUID) -> list[OwnerAccount]:
+def accounts_of(
+    conn: psycopg.Connection[Any],
+    pmc_id: UUID,
+    owner_id: UUID,
+    resolver: payments.Resolver | None = None,
+) -> list[OwnerAccount]:
+    """The owner's property accounts; with the server's resolver, each says why its trust bank
+    account takes no money online, if it doesn't."""
     return [
         OwnerAccount(
             account_id=account,
@@ -431,11 +442,21 @@ def accounts_of(conn: psycopg.Connection[Any], pmc_id: UUID, owner_id: UUID) -> 
             balance=rent.cents(Decimal(held)),
             reserve=rent.cents(Decimal(reserve)),
             short=rent.cents(max(Decimal(reserve) - Decimal(held), ZERO)),
+            why_not=None if resolver is None else resolver.why_bank(conn, pmc_id, bank_id),
         )
-        for account, prop, bank, held, reserve in conn.execute(
+        for account, prop, bank, held, reserve, bank_id in conn.execute(
             ACCOUNTS, {"pmc": pmc_id, "owner": owner_id, "day": rent.today(conn, pmc_id)}
         ).fetchall()
     ]
+
+
+def bank_of(conn: psycopg.Connection[Any], account: str) -> UUID | None:
+    """The trust bank account an owner's property account sits in."""
+    row = conn.execute(
+        "SELECT bank_account_id FROM trust_ledger_accounts WHERE ledger_account_id = %s",
+        (account,),
+    ).fetchone()
+    return None if row is None else UUID(str(row[0]))
 
 
 def why_not(
@@ -465,7 +486,7 @@ def pay_view(session: Owner, conn: Conn, request: Request) -> OwnerPayView:
         available=reason is None,
         why_not=reason,
         how_to_pay=company.how_to_pay(conn, session.pmc_id),
-        accounts=accounts_of(conn, session.pmc_id, session.person_id),
+        accounts=accounts_of(conn, session.pmc_id, session.person_id, online.resolver_of(request)),
         payments=[
             OwnerPayment(
                 id=payment,
@@ -482,9 +503,7 @@ def pay_view(session: Owner, conn: Conn, request: Request) -> OwnerPayView:
 @router.post("/checkout", status_code=201)
 def checkout(session: Owner, conn: Conn, request: Request, body: OwnerPay) -> online.Started:
     chosen, _ = online.settings_of(conn, session.pmc_id)
-    reason = why_not(request, conn, session.pmc_id, chosen)
-    partner = online.partner_of(request, conn, session.pmc_id)
-    if reason is not None or partner is None:
+    if why_not(request, conn, session.pmc_id, chosen) is not None:
         raise HTTPException(409, online.OFF)
     account = next(
         (
@@ -496,6 +515,12 @@ def checkout(session: Owner, conn: Conn, request: Request, body: OwnerPay) -> on
     )
     if account is None:
         raise HTTPException(404, "no such property account of yours")
+    # Through the Stripe account of the trust bank account the owner's account sits in (P-034).
+    partner = online.partner_for_bank(
+        request, conn, session.pmc_id, bank_of(conn, account.account_id)
+    )
+    if partner is None:
+        raise HTTPException(409, online.OFF)
     payment = uuid4()
     done = f"{outbox.PUBLIC_URL.get()}/pay/owner-done"
     try:
