@@ -356,6 +356,12 @@ TABLES = {
     # A unit's details (migration 0124): bedrooms, bathrooms, square feet and market rent, which
     # staff record; the latest row holds.
     "trust_unit_details": {"SELECT", "INSERT"},
+    # Commercial leases (migration 20261116000300, D-129): a property's use from a day, a
+    # commercial lease's own deposit return days and the day staff record its tenants left; the
+    # latest holds.
+    "trust_property_uses": {"SELECT", "INSERT"},
+    "trust_lease_deposit_return_days": {"SELECT", "INSERT"},
+    "trust_lease_vacate_days": {"SELECT", "INSERT"},
     # Online payments (migration 0150): a company's choices, each payment and what its partner
     # reported. The AI role reads them: amounts, leases, references, no account number.
     "trust_payment_settings": {"SELECT", "INSERT"},
@@ -687,6 +693,10 @@ FUNCTIONS = {
     "trust_schema_versions()": {"trust_app"},
     # A property's ownership shares in force on a day, and an amount split by them (0094).
     "trust_ownership_on(uuid,date)": {"trust_app"},
+    # A property's use on a day, residential with none on file, and the check that the day a
+    # lease's tenants left is of the lease and has come (migration 20261116000300).
+    "trust_property_use(uuid,date)": {"trust_app"},
+    "trust_check_vacate_day()": set(),
     "trust_split_by_ownership(uuid,date,numeric)": {"trust_app"},
     # A lease's housing assistance on a day, the authority's part of rent, what is open of one of
     # its charges, and the match of its payment to one (migration 0095).

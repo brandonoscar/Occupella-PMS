@@ -755,6 +755,7 @@ FEATURES = (
     "stripe-connect",
     "time-zone",
     "portal-two-step",
+    "commercial-leases",
 )
 
 

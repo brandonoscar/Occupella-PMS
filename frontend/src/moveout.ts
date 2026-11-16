@@ -40,6 +40,14 @@ export type MoveOut = {
   // The day the deposit and its statement are due back by the strictest deadline found
   // (docs/law.md); null before the lease has a last day, or once it was returned.
   return_by: string | null;
+  // How it was counted (migration 20261116000300, D-129): the property's use on the lease's last
+  // day, a commercial lease's own return days, the day staff recorded the tenants left, the day it
+  // counts from and the rule in words ("10 days after 11/01/2026, the day the tenants left").
+  use?: "residential" | "commercial";
+  return_days?: number | null;
+  vacated_on?: string | null;
+  left_on?: string | null;
+  return_rule?: string | null;
   fees: Fee[];
   // Its tenants' deposits the owner holds, outside trust: the owner returns them.
   owner_held?: OwnerHeld[];
@@ -63,6 +71,12 @@ export function returnBy(lease: MoveOut, today: string): { label: string; tone: 
   return lease.return_by < today
     ? { label: `Was due back ${usDate(lease.return_by)}`, tone: "danger" }
     : { label: `Return by ${usDate(lease.return_by)}`, tone: "caution" };
+}
+
+// What ending the lease sends: its last day, and the day the tenants left when staff give one
+// (a residential lease's deadline counts from it when it comes first).
+export function endBody(ends: string, vacated: string): { ends_on: string; vacated_on?: string } {
+  return vacated ? { ends_on: ends, vacated_on: vacated } : { ends_on: ends };
 }
 
 export function statementPath(leaseId: string, tenantId: string): string {

@@ -145,6 +145,31 @@ describe("MoveOutPage", () => {
     expect((screen.getAllByLabelText("Amount")[0] as HTMLInputElement).value).toBe("");
   });
 
+  it("ends a residential lease with the day its tenants left, and says how the deadline counts", async () => {
+    const fetch = server({}, [
+      { ...OPEN, use: "residential", vacated_on: null },
+      { ...ENDED, lease_id: "l4", unit: "Unit 4", use: "commercial", return_days: 45, left_on: "2026-06-30",
+        return_by: "2026-08-14", return_rule: "45 days after 06/30/2026, the lease's last day, as its terms set" },
+      { ...ENDED, lease_id: "l5", unit: "Unit 5", return_rule: "14 days after 06/20/2026, the day the tenants left" },
+    ]);
+    render(<MoveOutPage me={ME} />);
+    const commercial = await screen.findByRole("region", { name: "Property 1 / Unit 4: Tenant 1" });
+    expect(within(commercial).getByTestId("return-rule").textContent)
+      .toBe("Commercial lease: Due back 45 days after 06/30/2026, the lease's last day, as its terms set.");
+    expect(within(commercial).queryByLabelText("Day they left (if earlier)")).toBeNull();
+    const left = screen.getByRole("region", { name: "Property 1 / Unit 5: Tenant 1" });
+    expect(within(left).getByTestId("return-rule").textContent)
+      .toBe("Due back 14 days after 06/20/2026, the day the tenants left.");
+
+    const open = screen.getByRole("region", { name: "Property 1 / Unit 2: Tenant 1" });
+    fireEvent.change(within(open).getByLabelText("Last day"), { target: { value: "2026-07-31" } });
+    fireEvent.change(within(open).getByLabelText("Day they left (if earlier)"), { target: { value: "2026-07-20" } });
+    fireEvent.click(within(open).getByRole("button", { name: "End the lease" }));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "End the lease" }));
+    expect(await screen.findByText("The lease ends on 07/31/2026.")).toBeTruthy();
+    expect(posted(fetch)).toEqual([["/api/move-out/l2/end", { ends_on: "2026-07-31", vacated_on: "2026-07-20" }]]);
+  });
+
   it("shows a returned deposit with its statement, a refusal, and an empty or unreadable page", async () => {
     server({ "/api/move-out/l1/return": "Clerk 1 may not pay out money (the disburse role)" });
     render(<MoveOutPage me={ME} />);

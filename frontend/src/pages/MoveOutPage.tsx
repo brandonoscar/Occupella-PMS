@@ -13,6 +13,7 @@ import { MAX_BYTES, titleOf, toBase64, typeOf } from "../documents";
 import type { Fee, MoveOut, StatementSent } from "../moveout";
 import {
   chargeLabel,
+  endBody,
   feeLabel,
   hasEnded,
   leaseLabel,
@@ -82,6 +83,7 @@ function LeaseRow({ lease, refresh }: { lease: MoveOut; refresh: () => void }) {
   const today = companyDay();
   const id = lease.lease_id;
   const [ends, setEnds] = useState(lease.ends_on ?? "");
+  const [vacated, setVacated] = useState(lease.vacated_on ?? "");
   const [amount, setAmount] = useState("");
   const [memo, setMemo] = useState("");
   const [on, setOn] = useState(today);
@@ -103,12 +105,16 @@ function LeaseRow({ lease, refresh }: { lease: MoveOut; refresh: () => void }) {
         onSubmit={(event) => {
           event.preventDefault();
           ask(`End ${lease.property}, ${lease.unit}'s lease on ${usDate(ends)}? Rent is charged only through that day.`,
-            () => record(`/api/move-out/${id}/end`, { ends_on: ends }, () => `The lease ends on ${usDate(ends)}.`),
+            () => record(`/api/move-out/${id}/end`, endBody(ends, vacated), () => `The lease ends on ${usDate(ends)}.`),
             "End the lease");
         }}
       >
         <Field label="Last day" id={`ends-${id}`} type="date" required value={ends}
           onChange={(e) => setEnds(e.target.value)} />
+        {lease.use !== "commercial" && (
+          <Field label="Day they left (if earlier)" id={`vacated-${id}`} type="date" value={vacated}
+            onChange={(e) => setVacated(e.target.value)} />
+        )}
         <Button type="submit" variant="secondary">
           End the lease
         </Button>
@@ -152,6 +158,11 @@ function LeaseRow({ lease, refresh }: { lease: MoveOut; refresh: () => void }) {
           {Number(lease.carried) > 0 && ` and ${money(lease.carried)} at the home they moved from`} ·
           deposits held {money(lease.held)}
         </p>
+        {lease.return_rule && (
+          <p className="text-sm text-ink-muted" data-testid="return-rule">
+            {lease.use === "commercial" ? "Commercial lease: " : ""}Due back {lease.return_rule}.
+          </p>
+        )}
         {(lease.owner_held ?? []).length > 0 && (
           <OwnerHeldPart lease={lease} ended={ended} record={record} />
         )}

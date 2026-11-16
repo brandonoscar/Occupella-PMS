@@ -19,7 +19,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, StringConstraints
 
 from pms import exports
-from pms.api import addresses, leaving, rent, scope, setup, unit_details
+from pms.api import addresses, commercial, leaving, rent, scope, setup, unit_details
 from pms.api.deps import Conn, Staff, download, refusal
 from pms.api.setup import Name
 
@@ -202,6 +202,10 @@ class Property(BaseModel):
     nsf_fee: setup.NsfFee | None
     lease_break_fee: setup.LeaseBreakFee | None
     deposit_interest: setup.DepositInterestTerms | None
+    # Its use today, residential or commercial, and its uses from each day, the latest first
+    # (migration 20261116000300, D-129): a commercial lease's deposit is due back by its own terms.
+    use: commercial.Use = "residential"
+    uses: list[commercial.PropertyUse] = []
 
 
 # A lease's (on l) tenants: their names, and their ids in the same order.
@@ -417,6 +421,8 @@ def property_page(request: Request, session: Staff, conn: Conn, property_id: UUI
         else setup.DepositInterestTerms(
             starts_on=interest_starts, annual_percent=exports.text(interest.normalize())
         ),
+        use=commercial.use_on(conn, property_id, day),
+        uses=commercial.uses_of(conn, session.pmc_id, property_id),
     )
 
 
@@ -729,6 +735,9 @@ class Lease(rent.RentLease):
     holds: list[rent.Hold]
     # The latest notice to move out a tenant on it gave from the portal, if any.
     move_out_notice: leaving.MoveOutNotice | None = None
+    # What its deposit's deadline counts by (D-129): its property's use, a commercial lease's own
+    # return days, the day staff recorded its tenants left.
+    deposit_terms: commercial.DepositTerms | None = None
 
 
 LEASE_PEOPLE = f"""
@@ -775,6 +784,7 @@ def lease_page(session: Staff, conn: Conn, lease_id: UUID) -> Lease:
         people=people,
         holds=holds,
         move_out_notice=leaving.notice_of(conn, session.pmc_id, lease_id),
+        deposit_terms=commercial.terms_of(conn, session.pmc_id, lease_id),
     )
 
 

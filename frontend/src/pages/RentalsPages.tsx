@@ -26,6 +26,7 @@ import { Said } from "../components/Said";
 import { AddressCard } from "./AddressCard";
 import { FilesCard } from "./FilesCard";
 import { TaxCreditLimitsCard, TaxCreditUnitCard } from "./TaxCreditCards";
+import { PropertyUseCard } from "./CommercialCards";
 import { navigate } from "../router";
 import { agreementSummary, lateFeeSummary, leaseBreakFeeSummary, nsfFeeSummary } from "../setup";
 import { rateLine } from "../depositInterest";
@@ -247,6 +248,8 @@ export function PropertyPage({ me, id }: { me: Me; id: string }) {
               </div>
             </dl>
           </Card>
+          <PropertyUseCard propertyId={id} use={property.use ?? "residential"} uses={property.uses ?? []}
+            refresh={refresh} />
           <TaxCreditLimitsCard propertyId={id} />
           <Card title="Units">
             {property.units.length === 0 ? (

@@ -1,3 +1,4 @@
+import type { DepositTerms, PropertyUse, Use } from "./commercial";
 // Rentals as the API sends them (src/pms/api/rentals.py): pages of properties and leases, a
 // property, a unit, and search results; and how they read.
 import { money, usDate } from "./money";
@@ -88,6 +89,9 @@ export type Property = {
   nsf_fee: NsfFee | null;
   lease_break_fee: LeaseBreakFee | null;
   deposit_interest: DepositInterestTerms | null;
+  // Its use today and its uses from each day, the latest first (migration 20261116000300).
+  use?: Use;
+  uses?: PropertyUse[];
 };
 export type Unit = {
   id: string; name: string; archived: boolean; property: Ref; details: UnitDetails; leases: LeaseLine[];
@@ -231,6 +235,8 @@ export type LeaseDetail = RentLease & {
   people: LeasePerson[];
   // Its payment holds (an eviction filed), newest first.
   holds: Hold[];
+  // What its deposit's deadline counts by (D-129).
+  deposit_terms?: DepositTerms | null;
 };
 
 export type LedgerKind =

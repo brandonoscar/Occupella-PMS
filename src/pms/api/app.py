@@ -77,6 +77,7 @@ from pms.api import (
     budgets,
     calendar,
     chart,
+    commercial,
     company,
     custom_roles,
     dashboard,
@@ -1074,6 +1075,7 @@ def create_app(settings: Settings) -> FastAPI:
     app.include_router(deposit_interest.router)
     app.include_router(tax_credit.router)
     app.include_router(unit_details.router)
+    app.include_router(commercial.router)
     app.include_router(household.router)
     app.include_router(documents.router)
     app.include_router(company.router)

@@ -1476,3 +1476,14 @@ operations = [
 browser = [
   "features.spec.ts › the company gives back what it kept of a fee past a lease's early end, its own money first once its fees left trust",
 ]
+
+[[feature]]
+id = "commercial-leases"
+statement = "Commercial leases and the day a deposit is due back (the founder, 11/15; migration 20261116000300; D-129): staff set a property's use, residential or commercial, from a day on its page, and a commercial lease's own deposit return days on its page or as the lease is added; its deposit is then due back those days after its last day. A residential lease keeps the strictest rule found (14 days, 10 owing nothing), counted from the day its tenants actually left: the earliest of its last day, the day staff enter at Move-out's end and its notice's day once past. Move-outs, the Dashboard and the deposit statement say the day and how it was counted."
+operations = [
+  "POST /api/properties/{property_id}/use",
+  "POST /api/leases/{lease_id}/deposit-return-days",
+]
+browser = [
+  "features.spec.ts › staff make a property commercial with a lease's own deposit return days, and a residential deposit counts from the day its tenants left",
+]

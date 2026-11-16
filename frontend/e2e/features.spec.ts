@@ -6732,3 +6732,72 @@ test("an admin connects the company's Stripe account through Stripe Connect; a t
     "Not connected. Connect your Stripe account to take rent by bank and card.",
   );
 });
+
+test("staff make a property commercial with a lease's own deposit return days, and a residential deposit counts from the day its tenants left", async ({
+  page,
+}) => {
+  const people = seed.features["commercial-leases"]!;
+  await joinAsStaff(page, people.manager);
+  const yearAgo = daysFromToday(-365);
+  const yesterday = daysFromToday(-1);
+
+  // Aspen Row becomes commercial from a year back.
+  await openProperty(page, "Aspen Row");
+  const use = part(page, "Use");
+  await expect(use.getByTestId("property-use")).toContainText("Residential");
+  const setting = await setupPanel(page, "Set use");
+  await setting.getByLabel("Use").selectOption("commercial");
+  await setting.getByLabel("From").fill(yearAgo);
+  await setting.getByRole("button", { name: "Save use" }).click();
+  await expect(page.getByText(`Commercial from ${us(yearAgo)}.`)).toBeVisible();
+  await expect(use.getByTestId("property-use")).toContainText("Commercial");
+  await expect(use.getByLabel("Uses from each day")).toContainText(`Commercial from ${us(yearAgo)}, set by`);
+
+  // Drew Sample's lease there takes its own 30 days.
+  await openLease(page, "Aspen Row, Unit 1");
+  const terms = part(page, "Deposit return");
+  await expect(terms.getByTestId("deposit-terms")).toContainText("no deposit return days on file");
+  const days = await setupPanel(page, "Set return days", "Set deposit return days");
+  await days.getByLabel("Return days").fill("30");
+  await days.getByRole("button", { name: "Save return days" }).click();
+  await expect(page.getByText("Due back 30 days after its last day.")).toBeVisible();
+  await expect(terms.getByTestId("deposit-terms")).toContainText("due back 30 days after its last day");
+
+  // Ended yesterday: due back 30 days after it, on Move-outs and the Dashboard. A commercial
+  // lease takes no day the tenants left.
+  await section(page, "Move-outs");
+  const commercial = page.getByRole("region", { name: "Aspen Row / Unit 1: Drew Sample" });
+  await commercial.getByText("Move-out for Unit 1").click();
+  await expect(commercial.getByLabel("Day they left (if earlier)")).toHaveCount(0);
+  await commercial.getByLabel("Last day").fill(yesterday);
+  await commercial.getByRole("button", { name: "End the lease" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "End the lease" }).click();
+  await expect(commercial).toContainText(`The lease ends on ${us(yesterday)}.`);
+  await expect(commercial.getByTestId("return-rule")).toHaveText(
+    `Commercial lease: Due back 30 days after ${us(yesterday)}, the lease's last day, as its terms set.`,
+  );
+  const due = us(daysFromToday(29));
+  await expect(commercial).toContainText(`Return by ${due}`);
+  await section(page, "Dashboard");
+  await expect(attention(page, "Deposit to return")).toContainText("Unit 1, Aspen Row (Drew Sample)");
+  await expect(attention(page, "Deposit to return")).toContainText(`due back by ${due}`);
+
+  // Elm Court stays residential: Riley Demo left five days ago, the lease's last day a week on.
+  const left = daysFromToday(-5);
+  const ends = daysFromToday(7);
+  await section(page, "Move-outs");
+  const residential = page.getByRole("region", { name: "Elm Court / Unit 1: Riley Demo" });
+  await residential.getByText("Move-out for Unit 1").click();
+  await residential.getByLabel("Last day").fill(ends);
+  await residential.getByLabel("Day they left (if earlier)").fill(left);
+  await residential.getByRole("button", { name: "End the lease" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "End the lease" }).click();
+  await expect(residential).toContainText(`The lease ends on ${us(ends)}.`);
+  await expect(residential.getByTestId("return-rule")).toHaveText(
+    new RegExp(`^Due back 1[04] days after ${us(left).replaceAll("/", "\\/")}, the day the tenants left\\.$`),
+  );
+  await openLease(page, "Elm Court, Unit 1");
+  await expect(part(page, "Deposit return").getByTestId("deposit-terms")).toContainText(
+    `The tenants left on ${us(left)}.`,
+  );
+});
