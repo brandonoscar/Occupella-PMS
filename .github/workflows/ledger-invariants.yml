@@ -37,11 +37,12 @@ jobs:
     name: properties
     if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-24.04
-    # The tests run in two halves side by side, dealt by their measured times: in one run they
+    # The tests run in three shards side by side, dealt by their measured times: in one run they
     # had grown from 19m26s (PR #121) to 28 to 31 minutes and hit this cap on PR #168. A cap to
-    # stop a hung run, not a budget; 40 since the refunds' property (migration 20261116000100)
-    # took each half past three quarters of 35 (tests/tools/test_property_times.py).
-    timeout-minutes: 40
+    # stop a hung run, not a budget. Three since the refunds' property (migration
+    # 20261116000100) took each of two halves past three quarters of it
+    # (tests/tools/test_property_times.py).
+    timeout-minutes: 35
     services:
       postgres:
         image: mirror.gcr.io/library/postgres:16
@@ -72,24 +73,24 @@ jobs:
           chmod +x "$RUNNER_TEMP/bin/dbmate"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - run: pip install -r requirements-dev.txt
-      - name: Property tests (pr profile), two halves side by side
+      - name: Property tests (pr profile), three shards side by side
         env:
           HYPOTHESIS_PROFILE: pr
           PMS_TEST_SHARD_TIMES: ci/property-times.toml
         run: |
           mkdir -p failing-case
-          # Each half is dealt by the tests' times (ci/property-times.toml), as coverage's shards
+          # Each shard is dealt by the tests' times (ci/property-times.toml), as coverage's shards
           # are, and runs on a database of its own, at once on the runner's four cores.
           pids=()
-          for half in 1 2; do
-            PMS_TEST_SHARD="$half/2" pytest tests/properties -v -p no:cacheprovider \
-              --hypothesis-show-statistics --junitxml="failing-case/junit-$half.xml" \
-              > "failing-case/pytest-$half.log" 2>&1 &
+          for shard in 1 2 3; do
+            PMS_TEST_SHARD="$shard/3" pytest tests/properties -v -p no:cacheprovider \
+              --hypothesis-show-statistics --junitxml="failing-case/junit-$shard.xml" \
+              > "failing-case/pytest-$shard.log" 2>&1 &
             pids+=("$!")
           done
           status=0
           for pid in "${pids[@]}"; do wait "$pid" || status=1; done
-          cat failing-case/pytest-1.log failing-case/pytest-2.log
+          cat failing-case/pytest-1.log failing-case/pytest-2.log failing-case/pytest-3.log
           exit "$status"
       - name: Upload the failing case
         if: failure()
