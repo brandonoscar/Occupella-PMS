@@ -167,7 +167,7 @@ BEGIN
     ), 0);
     IF v_back + NEW.amount > v_paid THEN
         RAISE EXCEPTION 'trust: only % of payment % is left to refund; % is more',
-            to_char(greatest(v_paid - v_back, 0), 'FM$999,999,990.00'), v_payment,
+            to_char(greatest(v_paid - v_back, 0::numeric), 'FM$999,999,990.00'), v_payment,
             to_char(NEW.amount, 'FM$999,999,990.00')
             USING ERRCODE = 'check_violation';
     END IF;
@@ -220,7 +220,6 @@ DECLARE
     v_kept text;
     v_first text;
     v_earlier text;
-    v_n integer;
     v_account trust_ledger_accounts;
     v_held numeric;
     v_short numeric;

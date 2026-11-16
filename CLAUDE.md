@@ -604,7 +604,7 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   `trust_match_cutover_opening`, `trust_return_deposit`, `trust_pay_deposit_interest`, `trust_transfer_lease`, `trust_open_deposit_account`, `trust_propose_journal_entry`,
   `trust_post_journal_entry`, `trust_decline_journal_entry`, `trust_apply_assistance_payment`,
   `trust_bill_back_utility`, `trust_refund_unapplied_cash`, `trust_cover_returned_payment`,
-  `trust_repay_company_advance` and `trust_close_year`, which run as the table owner (`trust_charge_rent_due`, `trust_enter_recurring_bills` and
+  `trust_cover_take_back`, `trust_repay_company_advance` and `trust_close_year`, which run as the table owner (`trust_charge_rent_due`, `trust_enter_recurring_bills` and
   `trust_run_rent` run with the app's own grants). It can't call pgledger's posting functions: every posting it makes goes through
   `trust_post_transfers`, which takes an idempotency key, unique per PMC, so it is safe to
   retry: the same key returns the original transfers, and a different posting under it is
@@ -976,7 +976,10 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   on their page and portal) until staff who hold disburse take it from their account into the
   company's fee account, never more than is owed (`trust_repay_company_advance`,
   `trust_company_advance_repayments`); draws don't hold it back. No charge is matched to an
-  advance. Append-only, audited; the AI role reads both tables.
+  advance. What a refund or a part return leaves an owner short is covered the same way
+  (`trust_cover_take_back`, migration 20261116000100: the advance kept under the refund's key, or
+  the payment's for a return, checked at commit to take the account to exactly zero). Append-only,
+  audited; the AI role reads both tables.
 - Recurring bills: a bill that comes every month (`trust_recurring_bills`: vendor, owner's
   property account, amount, day of the month 1 to 28, first day; an end row stops it).
   `trust_enter_recurring_bills` enters each month's bill through a day, under the vendor
@@ -1170,9 +1173,31 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   /api/payments/connect/webhook`) maps each report's `account` to its company (404 for none),
   books nothing from another account or the other mode, and a live server refuses the platform's
   test key. Disconnecting stops the autopays saved at the account ('account changed', emailed).
-  `trust_connected_payments` names the account each payment started on. All append-only; the AI
-  role reads the card fee choice and the disputes, never an account, its state or which a payment
-  used.
+  `trust_connected_payments` names the account each payment started on. A dispute for part of a
+  payment, through Connect or keys alike, takes back only its part (`payments.disputed_part`, the
+  return's `returned_amount`; rent.take_back, the NSF fee charged), and the Dashboard lists it
+  until it closes (`part_disputes`; P-167). All append-only; the AI role reads the card fee choice
+  and the disputes, never an account, its state or which a payment used.
+- Refunds (migration 20261116000100, `src/pms/api/refunds.py`, the founder, 2026-11-15: refunds
+  happen in Occupella, never in Stripe's dashboard): staff refund a payment online, all or part,
+  never more than is left (`POST /api/payments/refunds`: a lease's payment's ⋯ menu and its
+  ledger line, `pages/RefundForm.tsx`; an owner's Financials, Paid in online), confirming the
+  amount; the partner the payment went through refunds it (`payments.Refunds`: Stripe's POST
+  /v1/refunds on its PaymentIntent under a retry key from the request id, through Connect on its
+  account with `refund_application_fee=false`, Occupella keeping its fee as Stripe keeps its own;
+  the fake partners at once). `trust_refunds` (the request, naming who, the disburse role and the
+  account's signers, never more with the others not failed and what came back than was paid) and
+  `trust_refund_outcomes` (succeeded or failed, once): the books move only once it succeeded, by
+  its report (refund.*, charge.refunded; a refund made in Stripe's dashboard is recorded the same
+  way, naming nobody, P-028) or the nightly look-up, once, under 'refund/<id>': through the cash
+  that took it, the payment's prepaid rent first, then what it paid of the lease's charges, the
+  most recent first or those staff chose (`rent.take_back`, the matches reversed, so they are
+  owed again), then its prepaid rent used since; the tenant's processing fee last, from the
+  company's fee account; no NSF fee. An owner short is refused in words unless staff had the
+  company cover it; an owner's own payment comes back out of their account, never covered
+  (P-061). What the books can't take yet waits on Banking (`refund`, `refund fee`). The receipt,
+  the tenant ledger (a line 'refund') and the tenant's email (`payment_refund`, while the server
+  sends email) say so. Append-only, audited; the AI role reads both tables.
 - Autopay (migration 0151, `src/pms/autopay.py`, `src/pms/api/autopay.py`, ADR 0009): a tenant
   sets up autopay of a lease from the portal (Autopay), a fixed amount each month or the balance
   due up to an amount they set (`trust_autopay`), and saves the bank account it pays from on the
