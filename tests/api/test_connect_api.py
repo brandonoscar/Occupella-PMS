@@ -1676,3 +1676,109 @@ def test_a_tenant_turning_autopay_off_as_the_company_disconnects_is_stopped_once
     assert conn.execute(
         "SELECT why FROM trust_autopay_stops WHERE autopay_id = %s", (mine,)
     ).fetchall() == [("tenant",)]
+
+
+# --- refunds through Connect (migration 20261116000100) -----------------------------------------
+
+
+def refund(client, payment, amount):
+    return client.post(
+        "/api/payments/refunds",
+        json={"payment_id": str(payment), "amount": amount, "request_id": str(uuid4())},
+    )
+
+
+def test_a_payment_through_the_fake_platform_is_refunded_at_once(
+    client, tenant_client, owner_client, conn, app_conn, staff, tenant, lease, pmc
+):
+    turn_on(client)
+    connect_company(client)
+    fund_company(conn, pmc)
+    payment = pay(tenant_client, lease, "300.00", "card")["id"]
+    says(client, payment, "paid")
+    owner = balance(conn, pmc.owners[0].account)
+    done = ok(refund(client, payment, "300.00"), 201)
+    assert (done["status"], done["booked"]) == ("succeeded", True)
+    assert balance(conn, pmc.owners[0].account) == owner - Decimal("300.00")
+    # An owner's payment through it, back out of their account.
+    join_as_owner(owner_client, app_conn, pmc)
+    account = pmc.owners[0].account
+    theirs = ok(
+        owner_client.post(
+            "/api/payments/connect/owner/checkout",
+            json={"account_id": account, "amount": "80.00", "method": "ach"},
+        ),
+        201,
+    )["id"]
+    says(client, theirs, "paid")
+    held = balance(conn, account)
+    assert ok(refund(client, theirs, "80.00"), 201)["booked"]
+    assert balance(conn, account) == held - Decimal("80.00")
+
+
+def test_a_refund_through_stripe_connect_is_on_the_payments_account_keeping_occupellas_fee(
+    database_url, monkeypatch, stripe, conn, app_conn, pmc, lease
+):
+    answers, calls = stripe
+    tag = uuid4().hex[:10]
+    with TestClient(create_app(stripe_settings(database_url, monkeypatch))) as browser:
+        acct = connected_through_stripe(browser, answers, conn, app_conn, pmc)
+        renter = TestClient(browser.app)
+        join_as_tenant(renter, conn, app_conn, pmc)
+        fund_company(conn, pmc)
+        answers[("POST", "/checkout/sessions")] = {
+            "id": f"cs_Synthetic2{tag}",
+            "url": f"https://checkout.stripe.test/c/cs_Synthetic2{tag}",
+        }
+        started = pay(renter, lease, "500.00", "card")
+        intent = f"pi_Synthetic2{tag}"
+        answers[("GET", f"/payment_intents/{intent}")] = {
+            "amount": 50000,
+            "latest_charge": {"balance_transaction": {"fee": 1500}},
+            "metadata": {"payment_id": started["id"]},
+        }
+        answers[("GET", f"/checkout/sessions/cs_Synthetic2{tag}")] = {"payment_intent": intent}
+        paid = {
+            "id": f"cs_Synthetic2{tag}",
+            "object": "checkout.session",
+            "payment_status": "paid",
+            "client_reference_id": started["id"],
+            "payment_intent": intent,
+        }
+        ok(signed(browser, acct, "checkout.session.completed", paid))
+        owner = balance(conn, pmc.owners[0].account)
+        answers[("POST", "/refunds")] = {
+            "id": f"re_Synthetic2{tag}",
+            "amount": 10000,
+            "status": "pending",
+            "metadata": {},
+        }
+        asked = ok(refund(browser, started["id"], "100.00"), 201)
+        assert asked["status"] == "pending"
+        [sent] = [c for c in calls if (c["method"], c["path"]) == ("POST", "/refunds")]
+        assert (sent["account"], sent["form"]["refund_application_fee"]) == (acct, "false")
+        assert sent["form"]["payment_intent"] == intent
+        said = {
+            "id": f"re_Synthetic2{tag}",
+            "object": "refund",
+            "amount": 10000,
+            "status": "succeeded",
+            "payment_intent": intent,
+            "metadata": {"payment_id": started["id"], "refund_id": asked["id"]},
+        }
+        # Its report books it once, however often it comes.
+        assert ok(signed(browser, acct, "refund.updated", said)) == {"recorded": True}
+        assert ok(signed(browser, acct, "refund.updated", said)) == {"recorded": True}
+        assert balance(conn, pmc.owners[0].account) == owner - Decimal("100.00")
+        # A dispute for part of the rest: only that part comes back (P-167).
+        dispute = {
+            "id": f"du_Synthetic2{tag}",
+            "payment_intent": intent,
+            "amount": 15000,
+            "status": "needs_response",
+            "balance_transactions": [{"amount": -15000, "fee": 1500}],
+        }
+        ok(signed(browser, acct, "charge.dispute.created", dispute))
+        assert balance(conn, pmc.owners[0].account) == owner - Decimal("250.00")
+        flagged = ok(browser.get("/api/today"))["part_disputes"]
+        assert [(f["disputed"], f["paid"]) for f in flagged] == [("150.00", "500.00")]

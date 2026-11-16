@@ -1,5 +1,6 @@
-"""Refunds through the API (src/pms/api/refunds.py, migration 20261116000100; the founder, 2026-11-15):
-staff refund a payment that came in online, all or part, the partner refunds it through the keys
+"""Refunds through the API (src/pms/api/refunds.py, migration 20261116000100; the founder,
+2026-11-15): staff refund a payment that came in online, all or part, the partner refunds it
+through the keys
 or account it went through, and the books move only once it says the refund succeeded, once:
 first the prepaid rent the payment held, then what it paid of the lease's charges (owed again),
 the most recent first or those staff chose, each from the account it went to; never an owner's
@@ -27,7 +28,6 @@ from helpers import (
     draw_owner,
     open_lease,
     post,
-    staff_named,
 )
 from people import join_as_owner, join_as_staff, join_as_tenant, tenant_of
 from pypdf import PdfReader
@@ -266,3 +266,385 @@ def test_the_receipt_and_the_ledger_show_a_refund(client, tenant_client, conn, p
     assert receipt.status_code == 200, receipt.text
     read = " ".join(p.extract_text() for p in PdfReader(io.BytesIO(receipt.content)).pages)
     assert "Refunded" in read and "$60.00" in read
+
+
+# --- through Stripe keys ---------------------------------------------------------------------
+
+
+# A Checkout Session's and its PaymentIntent's ids, new for each test: a partner's reference is
+# once in the database the whole run shares.
+CS = PI = ""
+
+
+@pytest.fixture(autouse=True)
+def stripes_ids():
+    global CS, PI
+    tag = uuid4().hex[:12]
+    CS, PI = f"cs_test_{tag}", f"pi_{tag}"
+
+
+@pytest.fixture
+def stripe_app(database_url, monkeypatch):
+    """The server's own Stripe keys (a server holding one company, as payments.Resolver asks),
+    each call Stripe is sent kept in `calls` and answered from `answers`."""
+    monkeypatch.setattr(payments, "many_companies", lambda conn: False)
+    monkeypatch.setenv("PMS_STRIPE_SECRET_KEY", "sk_test_not_real")
+    monkeypatch.setenv("PMS_STRIPE_WEBHOOK_SECRET", SECRET)
+    answers: dict = {}
+    calls: list = []
+
+    def call(self, method, path, form, key=""):
+        calls.append((method, path, dict(form), key))
+        if (method, path) not in answers:
+            raise payments.PartnerFailed(f"Stripe refused {method} {path}: HTTP 404", status=404)
+        return answers[(method, path)]
+
+    monkeypatch.setattr(payments.StripePartner, "_call", call)
+    settings = Settings(
+        database_url=database_url,
+        public_url="http://testserver",
+        cookie_secure=False,
+        payments="stripe",
+        email_sender="fake",
+    )
+    with TestClient(create_app(settings)) as browser, TestClient(create_app(settings)) as tenant:
+        yield browser, tenant, answers, calls
+
+
+def stripe_report(browser, kind, subject):
+    now = int(time.time())
+    body = json.dumps(
+        {
+            "id": f"evt_{uuid4().hex}",
+            "type": kind,
+            "created": now,
+            "livemode": False,
+            "data": {"object": subject},
+        }
+    ).encode()
+    mac = hmac.new(SECRET.encode(), f"{now}.".encode() + body, hashlib.sha256).hexdigest()
+    return browser.post(
+        "/api/payments/webhook/stripe",
+        content=body,
+        headers={"stripe-signature": f"t={now},v1={mac}", "content-type": "application/json"},
+    )
+
+
+@pytest.fixture
+def paid_by_stripe(stripe_app, conn, app_conn, pmc, lease):
+    """A tenant's $1,250.00 paid through Stripe Checkout (its PaymentIntent PI),
+    which paid the lease's rent and fee."""
+    browser, tenant_browser, answers, calls = stripe_app
+    join_as_staff(browser, conn, app_conn, pmc)
+    turn_on(browser)
+    answers[("POST", "/checkout/sessions")] = {"id": CS, "url": "https://checkout.test/1"}
+    join_as_tenant(tenant_browser, conn, app_conn, pmc)
+    payment = ok(
+        tenant_browser.post(f"/api/payments/leases/{lease}/checkout", json={"amount": "1250.00"}),
+        201,
+    )["id"]
+    answers[("GET", f"/payment_intents/{PI}")] = {
+        "amount": 125000,
+        "latest_charge": {"balance_transaction": {"fee": 500}},
+        "metadata": {"payment_id": payment},
+    }
+    answers[("GET", f"/checkout/sessions/{CS}")] = {"id": CS, "payment_intent": PI}
+    subject = {"id": CS, "client_reference_id": payment, "payment_intent": PI}
+    ok(stripe_report(browser, "checkout.session.async_payment_succeeded", subject))
+    # The company's fees, enough for Stripe's.
+    contribute(conn, pmc.pmc_id, pmc.owners[1].account, f"fund/{uuid4()}", "100.00")
+    post(conn, pmc.pmc_id, f"fee/{uuid4()}", [(pmc.owners[1].account, pmc.pmc_income, "100.00")])
+    return payment
+
+
+def stripe_refund(payment, cents, status, refund_id=None, ref="re_test_1"):
+    return {
+        "id": ref,
+        "object": "refund",
+        "amount": cents,
+        "status": status,
+        "payment_intent": PI,
+        "metadata": {"payment_id": payment, **({"refund_id": refund_id} if refund_id else {})},
+    }
+
+
+def test_a_refund_through_stripe_waits_for_stripe_then_books_once(
+    stripe_app, paid_by_stripe, conn, pmc, lease
+):
+    browser, _, answers, calls = stripe_app
+    payment = paid_by_stripe
+    answers[("POST", "/refunds")] = stripe_refund(payment, 30000, "pending")
+    asked = uuid4()
+    pending = ok(refund(browser, payment, "300.00", request_id=asked), 201)
+    assert (pending["status"], pending["booked"]) == ("pending", False)
+    sent = [c for c in calls if c[:2] == ("POST", "/refunds")]
+    assert sent == [
+        (
+            "POST",
+            "/refunds",
+            {
+                "payment_intent": PI,
+                "amount": "30000",
+                "metadata[payment_id]": payment,
+                "metadata[refund_id]": pending["id"],
+            },
+            f"refund-{asked}",
+        )
+    ]
+    owner = balance(conn, pmc.owners[0].account)
+    assert owed(conn, lease) == 0
+    # Stripe's report that it succeeded books it, once however often it comes.
+    said = stripe_refund(payment, 30000, "succeeded", pending["id"])
+    assert ok(stripe_report(browser, "refund.updated", said)) == {"recorded": True}
+    assert ok(stripe_report(browser, "refund.updated", said)) == {"recorded": True}
+    assert balance(conn, pmc.owners[0].account) == owner - Decimal("300.00")
+    assert owed(conn, lease) == Decimal("300.00")
+    shown = ok(client_lease(browser, lease))["payments"][0]["refund"]
+    assert shown["left"] == "950.00"
+    assert [(r["status"], r["booked"]) for r in shown["refunds"]] == [("succeeded", True)]
+    assert ok(browser.get("/api/payments/waiting")) == []
+    # The tenant was told it is on its way.
+    assert conn.execute(
+        "SELECT subject FROM trust_emails WHERE kind = 'payment_refund' AND pmc_id = %s",
+        (pmc.pmc_id,),
+    ).fetchall() == [("A refund of $300.00 is on its way",)]
+
+
+def client_lease(browser, lease):
+    return browser.get(f"/api/leases/{lease}")
+
+
+def test_a_refund_stripe_says_failed_moves_nothing_and_can_be_asked_again(
+    stripe_app, paid_by_stripe, conn, pmc
+):
+    browser, _, answers, _ = stripe_app
+    payment = paid_by_stripe
+    answers[("POST", "/refunds")] = stripe_refund(payment, 125000, "pending")
+    pending = ok(refund(browser, payment, "1250.00"), 201)
+    owner = balance(conn, pmc.owners[0].account)
+    failed = stripe_refund(payment, 125000, "failed", pending["id"])
+    assert ok(stripe_report(browser, "refund.failed", failed)) == {"recorded": True}
+    assert balance(conn, pmc.owners[0].account) == owner
+    assert conn.execute(
+        "SELECT outcome FROM trust_refund_outcomes WHERE refund_id = %s", (pending["id"],)
+    ).fetchall() == [("failed",)]
+    # Stripe refuses one at once: nothing is recorded.
+    answers[("POST", "/refunds")] = stripe_refund(payment, 1000, "failed", ref="re_test_2")
+    refused(refund(browser, payment, "10.00"), 502, "refused the refund")
+    # Stripe doesn't answer: nothing is recorded either.
+    del answers[("POST", "/refunds")]
+    answers[("POST", "/refunds")] = None
+    refused(refund(browser, payment, "10.00"), 502)
+    answers[("POST", "/refunds")] = stripe_refund(payment, 125000, "succeeded", ref="re_test_3")
+    assert ok(refund(browser, payment, "1250.00"), 201)["booked"]
+    assert balance(conn, pmc.owners[0].account) == owner - Decimal("1250.00")
+
+
+def test_a_refund_made_in_stripes_dashboard_is_booked_once_naming_nobody(
+    stripe_app, paid_by_stripe, conn, pmc, lease
+):
+    """docs/edge-cases.md P-028: staff refund in Stripe's dashboard all the same."""
+    browser, _, answers, _ = stripe_app
+    assert paid_by_stripe
+    owner = balance(conn, pmc.owners[0].account)
+    dashboard = {
+        "id": "re_dash_1",
+        "amount": 20000,
+        "status": "succeeded",
+        "payment_intent": PI,
+        "metadata": {},
+    }
+    answers[("GET", "/refunds")] = {"data": [dashboard]}
+    charge_subject = {"id": "ch_1", "object": "charge", "payment_intent": PI}
+    assert ok(stripe_report(browser, "charge.refunded", charge_subject)) == {"recorded": True}
+    # The same refund reported again, as refund.updated: nothing twice.
+    assert ok(stripe_report(browser, "refund.updated", dashboard)) == {"recorded": True}
+    assert balance(conn, pmc.owners[0].account) == owner - Decimal("200.00")
+    assert conn.execute(
+        "SELECT amount, request_id, recorded_by FROM trust_refunds WHERE pmc_id = %s",
+        (pmc.pmc_id,),
+    ).fetchall() == [(Decimal("200.00"), None, None)]
+    # A charge with no payment, a refund of a payment the PMS didn't start: nothing recorded.
+    assert ok(stripe_report(browser, "charge.refunded", {"id": "ch_2"})) == {"recorded": False}
+    answers[("GET", "/payment_intents/pi_9")] = {"metadata": {}}
+    other = dashboard | {"id": "re_other", "payment_intent": "pi_9"}
+    assert ok(stripe_report(browser, "refund.created", other)) == {"recorded": False}
+    # More than is left, as Stripe never would: acknowledged, nothing booked.
+    too_much = dashboard | {"id": "re_dash_2", "amount": 200000}
+    assert ok(stripe_report(browser, "refund.updated", too_much)) == {"recorded": True}
+    assert balance(conn, pmc.owners[0].account) == owner - Decimal("200.00")
+
+
+def test_a_refund_reported_before_its_payment_is_paid_is_sent_again(
+    stripe_app, conn, app_conn, pmc, lease
+):
+    browser, tenant_browser, answers, _ = stripe_app
+    join_as_staff(browser, conn, app_conn, pmc)
+    turn_on(browser)
+    answers[("POST", "/checkout/sessions")] = {"id": CS, "url": "https://checkout.test/5"}
+    join_as_tenant(tenant_browser, conn, app_conn, pmc)
+    payment = ok(
+        tenant_browser.post(f"/api/payments/leases/{lease}/checkout", json={"amount": "50.00"}),
+        201,
+    )["id"]
+    early = stripe_refund(payment, 5000, "succeeded", ref="re_early")
+    refused(stripe_report(browser, "refund.created", early), 409, "send this again later")
+
+
+def test_a_dispute_for_part_of_a_payment_takes_back_only_that_part(
+    stripe_app, paid_by_stripe, conn, pmc, lease
+):
+    """docs/edge-cases.md P-167, through a company's own keys or the server's as through Connect:
+    the disputed $300.00 comes off the lease, the rest stays in the books; won, it is back."""
+    browser, _, answers, _ = stripe_app
+    payment = paid_by_stripe
+    owner = balance(conn, pmc.owners[0].account)
+    add_nsf_fee_policy(conn, pmc.pmc_id, pmc.owners[0].property_id, TODAY - 90 * DAY, "25.00")
+    dispute = {
+        "id": "du_part",
+        "payment_intent": PI,
+        "amount": 30000,
+        "status": "needs_response",
+        "balance_transactions": [{"amount": -30000, "fee": 1500}],
+    }
+    assert ok(stripe_report(browser, "charge.dispute.created", dispute)) == {"recorded": True}
+    assert balance(conn, pmc.owners[0].account) == owner - Decimal("300.00")
+    # 300.00 of the payment is owed again, and the property's NSF fee.
+    assert owed(conn, lease) == Decimal("325.00")
+    assert conn.execute(
+        "SELECT returned_amount FROM trust_online_payment_events"
+        " WHERE payment_id = %s AND kind = 'returned'",
+        (payment,),
+    ).fetchone() == (Decimal("300.00"),)
+    # Only what wasn't disputed is left to refund.
+    lease_page = ok(client_lease(browser, lease))
+    assert lease_page["payments"][0]["refund"]["left"] == "950.00"
+    # The Dashboard says a dispute is for part of a payment.
+    flagged = ok(browser.get("/api/today"))["part_disputes"]
+    assert [(f["disputed"], f["paid"], f["lease_id"]) for f in flagged] == [
+        ("300.00", "1250.00", str(lease))
+    ]
+    won = dispute | {
+        "status": "won",
+        "balance_transactions": [
+            {"amount": -30000, "fee": 1500},
+            {"amount": 30000, "fee": -1500},
+        ],
+    }
+    ok(stripe_report(browser, "charge.dispute.funds_reinstated", won))
+    # The $300.00 is in the books again, paying what it paid; the NSF fee stays for staff.
+    assert balance(conn, pmc.owners[0].account) == owner
+    assert owed(conn, lease) == Decimal("25.00")
+    assert ok(browser.get("/api/today"))["part_disputes"] == []
+
+
+def test_the_nightly_look_up_books_a_refund_stripe_sent_no_word_of(
+    stripe_app, paid_by_stripe, conn, pmc
+):
+    from pms import look_ups
+
+    browser, _, answers, _ = stripe_app
+    payment = paid_by_stripe
+    answers[("POST", "/refunds")] = stripe_refund(payment, 10000, "pending")
+    pending = ok(refund(browser, payment, "100.00"), 201)
+    owner = balance(conn, pmc.owners[0].account)
+    later = datetime.now(UTC) + 8 * DAY
+    resolver = payments.Resolver(payments.StripePartner("sk_test_not_real", SECRET))
+    answers[("GET", "/refunds/re_test_1")] = stripe_refund(payment, 10000, "pending")
+    looked = look_ups.look_up_waiting(conn, resolver, [pmc.pmc_id], now=later)
+    assert (looked.asked, looked.recorded) == (1, 0)
+    answers[("GET", "/refunds/re_test_1")] = stripe_refund(
+        payment, 10000, "succeeded", pending["id"]
+    )
+    looked = look_ups.look_up_waiting(conn, resolver, [pmc.pmc_id], now=later)
+    assert (looked.asked, looked.recorded) == (1, 1)
+    assert balance(conn, pmc.owners[0].account) == owner - Decimal("100.00")
+    # Stripe no longer answering about one: unanswered, asked again tomorrow.
+    answers[("POST", "/refunds")] = stripe_refund(payment, 1000, "pending", ref="re_test_9")
+    ok(refund(browser, payment, "10.00"), 201)
+    looked = look_ups.look_up_waiting(conn, resolver, [pmc.pmc_id], now=later)
+    assert (looked.asked, looked.unanswered) == (1, 1)
+
+
+def test_a_refund_an_owner_cant_cover_when_it_succeeds_waits_for_staff(
+    stripe_app, paid_by_stripe, conn, pmc
+):
+    browser, _, answers, _ = stripe_app
+    payment = paid_by_stripe
+    answers[("POST", "/refunds")] = stripe_refund(payment, 20000, "pending")
+    pending = ok(refund(browser, payment, "200.00"), 201)
+    # The owner's money goes out before Stripe says the refund succeeded.
+    held = balance(conn, pmc.owners[0].account)
+    draw_owner(conn, pmc.pmc_id, pmc.owners[0].account, f"draw/{uuid4()}", held, datetime.now(UTC))
+    said = stripe_refund(payment, 20000, "succeeded", pending["id"])
+    ok(stripe_report(browser, "refund.updated", said))
+    waiting = ok(browser.get("/api/payments/waiting"))
+    assert [(w["what"], w["amount"], w["owner_short"], w["refund_id"]) for w in waiting] == [
+        ("refund", "200.00", "200.00", pending["id"])
+    ]
+    cover = {"cover_shortfall": True, "request_id": str(uuid4())}
+    ok(browser.post(f"/api/payments/{payment}/record", json=cover), 204)
+    ok(browser.post(f"/api/payments/{payment}/record", json=cover), 204)  # again: nothing new
+    assert balance(conn, pmc.owners[0].account) == 0
+    assert ok(browser.get("/api/payments/waiting")) == []
+    assert conn.execute(
+        "SELECT count(*), sum(amount) FROM trust_company_advances WHERE pmc_id = %s",
+        (pmc.pmc_id,),
+    ).fetchone() == (1, Decimal("200.00"))
+    # No refund waits now: a cover of nothing is refused.
+    refused(
+        browser.post(
+            f"/api/payments/{payment}/record",
+            json={"cover_shortfall": True, "request_id": str(uuid4())},
+        ),
+        409,
+        "hasn't said this payment came back",
+    )
+
+
+def test_a_tenants_processing_fee_comes_back_last_from_the_company(
+    stripe_app, conn, app_conn, pmc, lease
+):
+    browser, tenant_browser, answers, _ = stripe_app
+    join_as_staff(browser, conn, app_conn, pmc)
+    ok(
+        browser.post("/api/payments/settings", json={"online": True, "ach_fee_payer": "tenant"}),
+        204,
+    )
+    answers[("POST", "/checkout/sessions")] = {"id": CS, "url": "https://checkout.test/7"}
+    join_as_tenant(tenant_browser, conn, app_conn, pmc)
+    started = ok(
+        tenant_browser.post(f"/api/payments/leases/{lease}/checkout", json={"amount": "100.00"}),
+        201,
+    )
+    payment = started["id"]
+    fee = conn.execute(
+        "SELECT tenant_fee FROM trust_online_payments WHERE id = %s", (payment,)
+    ).fetchone()[0]
+    answers[("GET", f"/payment_intents/{PI}")] = {
+        "latest_charge": {"balance_transaction": {"fee": 0}},
+        "metadata": {"payment_id": payment},
+    }
+    answers[("GET", f"/checkout/sessions/{CS}")] = {"payment_intent": {"id": PI}}
+    subject = {"id": CS, "client_reference_id": payment, "payment_intent": PI}
+    ok(stripe_report(browser, "checkout.session.async_payment_succeeded", subject))
+    # The company took its fees out of trust since: its fee account holds nothing.
+    company = balance(conn, pmc.pmc_income)
+    post(conn, pmc.pmc_id, f"out/{uuid4()}", [(pmc.pmc_income, pmc.operating_cash, company)])
+    whole = Decimal("100.00") + fee
+    refused(refund(browser, payment, str(whole)), 409, "record the company's deposit first")
+    # Stripe refunds it all from its dashboard: the fee waits for the company's deposit.
+    dashboard = {
+        "id": "re_dash_7",
+        "amount": int(whole * 100),
+        "status": "succeeded",
+        "payment_intent": PI,
+        "metadata": {"payment_id": payment},
+    }
+    ok(stripe_report(browser, "refund.updated", dashboard))
+    waiting = ok(browser.get("/api/payments/waiting"))
+    assert [(w["what"], w["company_owes"]) for w in waiting] == [("refund fee", f"{fee}")]
+    bank = waiting[0]["bank_account_id"]
+    deposit = {"bank_account_id": bank, "amount": f"{fee}", "request_id": str(uuid4())}
+    ok(browser.post("/api/payments/partner-fees/cover", json=deposit))
+    assert ok(browser.get("/api/payments/waiting")) == []

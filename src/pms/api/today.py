@@ -24,6 +24,7 @@ from fastapi import APIRouter, Query
 from pydantic import BaseModel
 
 from pms.api import (
+    disputes,
     drafts,
     journal,
     leasing,
@@ -288,6 +289,8 @@ class Today(BaseModel):
     rent_not_posted: RentNotPosted | None = None
     # Autopays stopped because the company's payments account changed (P-065).
     autopays_moved: list[AutopayMoved] = []
+    # Card disputes open for part of a payment: only that part came off the books (P-167).
+    part_disputes: list[disputes.PartDispute] = []
 
 
 # The leases named as the rent page names them: property, unit and every tenant on it.
@@ -462,6 +465,7 @@ def today(session: Staff, conn: Conn, on: Annotated[date | None, Query()] = None
         month_to_month=holdovers(conn, session.pmc_id, day),
         move_out_notices=notices_given(conn, session.pmc_id, day),
         autopays_moved=autopays_moved(conn, session.pmc_id, day),
+        part_disputes=disputes.part_disputes(conn, session.pmc_id),
         messages_waiting=[t for t in messages.threads(conn, session.pmc_id) if t.waiting],
         drafts_waiting=[
             drafts.row_of(d) for d in drafts.drafts_of(conn, session.pmc_id, show="waiting")[0]

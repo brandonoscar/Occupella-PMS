@@ -725,7 +725,7 @@ def cover(conn: psycopg.Connection[Any], row: op.Row, request_id: UUID) -> None:
             (row.pmc_id, cover_key(request_id)),
         ).fetchone():
             return  # a retry: covered and booked already
-        raise HTTPException(409, "no refund of this payment waits for the books")
+        raise HTTPException(409, "the payments partner hasn't said this payment came back")
     assert refund.outcome_at is not None
     try:
         with conn.transaction():

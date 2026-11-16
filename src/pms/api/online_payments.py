@@ -680,10 +680,9 @@ def cover_return(
     """Staff have the company cover an owner's shortfall for a return that waits (Cover the
     shortfall): the company's money in for exactly what is short, then the bounce, as rent.bounce
     records one with a cover; a refusal of either is a 409 in words, recording nothing. The same
-    request id again, once the bounce is in, records nothing new."""
-    if "returned" not in events:
-        raise HTTPException(409, "the payments partner hasn't said this payment came back")
-    first = conn.execute(POSTED, (row.pmc_id, payment_key(row.id))).fetchone()
+    request id again, once the bounce is in, records nothing new. Only of a payment the partner
+    said came back: the caller (record) asks."""
+    first =conn.execute(POSTED, (row.pmc_id, payment_key(row.id))).fetchone()
     assert first is not None  # the caller recorded the payment first
     if posted(conn, row.pmc_id, bounce_key(row.id)):
         if rent.covered_by(conn, row.pmc_id, request_id) == payment_key(row.id):
@@ -1349,7 +1348,7 @@ def record(session: Staff, conn: Conn, payment_id: UUID, body: Record) -> None:
         assert body.request_id is not None  # the model checks it
         from pms.api import refunds  # a refund that waits for an owner's money
 
-        if "returned" in events or refunds.waiting_refund(conn, row.id) is None:
+        if "returned" in events:
             cover_return(conn, row, events, body.request_id)
         else:
             refunds.cover(conn, row, body.request_id)

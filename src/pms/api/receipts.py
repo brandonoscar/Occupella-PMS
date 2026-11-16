@@ -1,8 +1,8 @@
 """A tenant's payment receipt (the founder's review, q029): one PDF per payment, for staff to print
 from the lease's ledger and for the tenant to download in the portal. It says who paid, for which
 home, the day, the amount and how it came, what it paid of each charge, what was held as prepaid
-rent, once it came back, that it bounced, and each refund of it; signed with the company's name and address. It
-reads what was recorded and moves no money.
+rent, once it came back, that it bounced, and each refund of it; signed with the company's name
+and address. It reads what was recorded and moves no money.
 """
 
 from __future__ import annotations
