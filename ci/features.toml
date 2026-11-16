@@ -1282,6 +1282,31 @@ browser = [
 ]
 
 [[feature]]
+id = "payout-returns"
+statement = "A payout the bank returned or whose check is voided (docs/edge-cases.md P-115, P-116, P-121): from an owner's Financials, Pay owners' and Pay bills' lists of payouts and a bill's payments, staff record an ACH draw or bill payment the bank returned (the day and why, asked first naming the amount): its money comes back into the owner's balance, or for a bill into trust for the vendor, the bill owed again by that part, once; the owner's Payouts card and Pay owners say their last ACH came back until their bank account is changed, and Pay owners asks before paying them by ACH. A printed check is voided and reissued under the trust bank account's next number (no money moves; a run's check prints again under it) or voided alone (its money comes back). Each takes disburse and the account's signers."
+operations = [
+  "GET /api/payouts/sent",
+  "POST /api/payouts/draws/{transfer_id}/returned",
+  "POST /api/payouts/draws/{transfer_id}/void-check",
+  "POST /api/payouts/bill-payments/{transfer_id}/returned",
+  "POST /api/payouts/bill-payments/{transfer_id}/void-check",
+]
+browser = [
+  "features.spec.ts › staff record an owner's ACH draw the bank returned, void and reissue a check and print it, void it alone, and a vendor's ACH payment comes back owed again",
+]
+
+[[feature]]
+id = "statement-removals"
+statement = "Importing a bank statement asks first, saying the file's days, lines, money in and out and balances, and whether the file came in already or is out of turn (P-130); staff remove the latest statement, imported by mistake, from its row's menu, naming why and asked first, while none of its lines is matched and no approved month covers it: month-end leaves it out from then on, and the right file, or the same one, comes in after."
+operations = [
+  "POST /api/reconcile/statements/preview",
+  "POST /api/reconcile/statements/{statement_id}/remove",
+]
+browser = [
+  "features.spec.ts › staff see a statement's days, lines and balances before it comes in, remove one imported by mistake, and bring the file in again",
+]
+
+[[feature]]
 id = "ai-keys"
 statement = "An admin makes an API key in Settings, AI (ADR 0011) and sees its secret once; the list shows each key by its first characters, who made it and whether it was taken back. Software sends the key, with no session, and reads whose books it holds and the company's reports as the AI's role, which moves no money and changes nothing; the staff pages refuse a key. Taken back from its row's menu, the key opens nothing from its next request."
 operations = [

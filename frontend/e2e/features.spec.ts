@@ -1128,6 +1128,7 @@ test("staff pay part of a bill by check with its number, the statement matches t
     .getByLabel("Statement file (CSV or OFX)")
     .setInputFiles({ name: "statement.csv", mimeType: "text/csv", buffer: Buffer.from(csv) });
   await page.getByRole("button", { name: "Import statement" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Import" }).click();
   await expect(page.getByText("1 check matched to bill payments by number and amount.")).toBeVisible();
 
   // The other line looks like RF-4002, not paid yet: staff confirm, and it is recorded paid.
@@ -5974,6 +5975,137 @@ test("staff set the draw day and how owners and vendors are paid, keep the bank'
   const billRecords = (await billFile.text()).split(/\r?\n/).filter(Boolean);
   expect(billRecords.find((record) => record.startsWith("5"))).toContain("CCD");
   expect(billRecords.find((record) => record.startsWith("6"))?.slice(1, 3)).toBe("32");
+});
+
+test("staff record an owner's ACH draw the bank returned, void and reissue a check and print it, void it alone, and a vendor's ACH payment comes back owed again", async ({
+  page,
+}) => {
+  const people = seed.features["payout-returns"]!;
+  await joinAsStaff(page, people.manager);
+
+  // Demo Owner A's draw by ACH came back: the account was closed.
+  await openOwner(page, "Demo Owner A");
+  await page.getByRole("tab", { name: "Financials" }).click();
+  const draws = page.getByRole("table", { name: "Draws" });
+  const achDraw = draws.getByRole("row", { name: `Demo Owner A, Owner draw, Birch Flats, ${us(today())}` });
+  await expect(achDraw).toContainText("ACH");
+  await achDraw.getByRole("button", { name: "Actions for Demo Owner A, Owner draw, Birch Flats" }).click();
+  await page.getByRole("menuitem", { name: "Returned by the bank" }).click();
+  const returned = page.getByRole("dialog", { name: "Returned by the bank" });
+  await returned.getByLabel("Why the bank returned it").selectOption({ label: "Account closed" });
+  await returned.getByRole("button", { name: "Record the $400.00 return" }).click();
+  await expect(page.getByRole("alertdialog")).toContainText(
+    `Put $400.00 back into Demo Owner A's balance? The bank returned it on ${us(today())}.`,
+  );
+  await page.getByRole("alertdialog").getByRole("button", { name: "Put it back" }).click();
+  await expect(page.getByRole("main")).toContainText("$400.00 came back into trust: Account closed.");
+  await expect(achDraw).toContainText("Returned");
+  await expect(achDraw).toContainText(`Returned by the bank ${us(today())}: Account closed`);
+  // How they are paid says so until staff check their bank account.
+  await page.getByRole("tab", { name: "Summary" }).click();
+  await expect(part(page, "Payouts")).toContainText(
+    `The bank returned Demo Owner A's last ACH draw on ${us(today())} (Account closed): check their bank account before paying them by ACH again.`,
+  );
+  await section(page, "Pay owners");
+  await expect(page.getByRole("row", { name: "Demo Owner A, Birch Flats" }).getByTestId("ach-returned"))
+    .toHaveText(`Last ACH returned ${us(today())}: Account closed`);
+
+  // Demo Owner B's check 6001 was lost: voided and reissued as the next check, which prints again.
+  const paid = page.getByRole("table", { name: "Owner draws paid" });
+  const checkDraw = paid.getByRole("row", { name: `Demo Owner B, Owner draw, Aspen Row, ${us(today())}` });
+  await checkDraw.getByRole("button", { name: "Actions for Demo Owner B, Owner draw, Aspen Row" }).click();
+  await page.getByRole("menuitem", { name: "Void check 6001" }).click();
+  let voiding = page.getByRole("dialog", { name: "Void check" });
+  await voiding.getByLabel("Why").fill("Lost in the mail");
+  await voiding.getByRole("button", { name: "Void and reissue" }).click();
+  await expect(page.getByRole("alertdialog")).toContainText(
+    "Void check 6001 and reissue it as the account's next check? The payout of $200.00 stands; no money moves.",
+  );
+  await page.getByRole("alertdialog").getByRole("button", { name: "Void and reissue" }).click();
+  await expect(page.getByRole("main")).toContainText("Voided check 6001: reissued as check 6002.");
+  await expect(checkDraw).toContainText(`Check 6001 voided ${us(today())} (Lost in the mail), reissued as 6002`);
+  const reprint = await page.request.get(
+    (await checkDraw.getByRole("link", { name: "Print" }).getAttribute("href")) ?? "",
+  );
+  expect([reprint.status(), reprint.headers()["content-type"]]).toEqual([200, "application/pdf"]);
+  expect(pdfText(await reprint.body())).toContain("6002");
+
+  // The reissued check was never cashed either: voided alone, its money comes back.
+  await checkDraw.getByRole("button", { name: "Actions for Demo Owner B, Owner draw, Aspen Row" }).click();
+  await page.getByRole("menuitem", { name: "Void check 6002" }).click();
+  voiding = page.getByRole("dialog", { name: "Void check" });
+  await voiding.getByLabel("Why").fill("Owner asked to be paid by ACH");
+  await voiding.getByLabel("Void only: the money comes back into trust").check();
+  await voiding.getByRole("button", { name: "Void the check" }).click();
+  await expect(page.getByRole("alertdialog")).toContainText("Void check 6002 and put $200.00 back into trust?");
+  await page.getByRole("alertdialog").getByRole("button", { name: "Void it" }).click();
+  await expect(page.getByRole("main")).toContainText("Voided check 6002: $200.00 came back into trust.");
+  await expect(checkDraw).toContainText("Check void");
+
+  // Demo Plumbing Co's ACH payment of PLB-R1 came back: the bill is owed again.
+  await section(page, "Bills");
+  await page.getByRole("link", { name: "Pay bills" }).click();
+  const billPaid = page.getByRole("table", { name: "Bill payments" })
+    .getByRole("row", { name: `Demo Plumbing Co, Bill PLB-R1, ${us(today())}` });
+  await billPaid.getByRole("button", { name: "Actions for Demo Plumbing Co, Bill PLB-R1" }).click();
+  await page.getByRole("menuitem", { name: "Returned by the bank" }).click();
+  const vendorBack = page.getByRole("dialog", { name: "Returned by the bank" });
+  await vendorBack.getByLabel("Why the bank returned it").selectOption({ label: "Invalid account number" });
+  await vendorBack.getByRole("button", { name: "Record the $120.00 return" }).click();
+  await expect(page.getByRole("alertdialog")).toContainText(
+    "Put $120.00 back for Demo Plumbing Co, and Bill PLB-R1 is owed again by that much?",
+  );
+  await page.getByRole("alertdialog").getByRole("button", { name: "Put it back" }).click();
+  await expect(page.getByRole("main")).toContainText("$120.00 came back into trust: Invalid account number.");
+  await expect(billPaid).toContainText("Returned");
+  await page.reload();
+  await expect(page.getByLabel("Pay Demo Plumbing Co PLB-R1")).toBeVisible();
+});
+
+test("staff see a statement's days, lines and balances before it comes in, remove one imported by mistake, and bring the file in again", async ({
+  page,
+}) => {
+  const people = seed.features["statement-removals"]!;
+  await joinAsStaff(page, people.manager);
+  await page.getByRole("navigation", { name: "Sections" }).getByRole("link", { name: "Banking", exact: true }).click();
+  await page.getByRole("row", { name: /Demo operating trust/ }).getByRole("link").first().click();
+  await page.getByRole("tab", { name: "Statements" }).click();
+  const statements = page.getByRole("table", { name: "Statements" });
+  const before = await statements.getByRole("row").count();
+
+  // Another account's file: the import asks first, saying what it would bring in.
+  const csv = ["Date,Description,Amount,Reference", `${today()},DEPOSIT,75.00,X-1`].join("\n");
+  const choose = () => page.getByLabel("Statement file (CSV or OFX)")
+    .setInputFiles({ name: "other-account.csv", mimeType: "text/csv", buffer: Buffer.from(csv) });
+  await choose();
+  await expect(page.getByText("Ready: other-account.csv.")).toBeVisible();
+  await page.getByRole("button", { name: "Import statement" }).click();
+  await expect(page.getByRole("alertdialog")).toContainText(
+    `Import 1 line, ${us(firstOfThisMonth())} to ${us(today())}:`,
+  );
+  await expect(page.getByRole("alertdialog")).toContainText("$75.00 in, $0.00 out");
+  await page.getByRole("alertdialog").getByRole("button", { name: "Import" }).click();
+  await expect(page.getByText(`Imported 1 line, ${us(firstOfThisMonth())} to ${us(today())}.`)).toBeVisible();
+  await expect(statements.getByRole("row")).toHaveCount(before + 1);
+
+  // It was the wrong account's: removed, naming why.
+  const period = `${us(firstOfThisMonth())} to ${us(today())}`;
+  await page.getByRole("button", { name: `Actions for statement ${period}` }).click();
+  await page.getByRole("menuitem", { name: "Remove" }).click();
+  const removing = page.getByRole("dialog", { name: "Remove statement" });
+  await removing.getByLabel("Why").fill("Another account's file");
+  await removing.getByRole("button", { name: "Remove statement" }).click();
+  await expect(page.getByRole("alertdialog")).toContainText(`Remove the statement of ${period}, 1 line closing at`);
+  await page.getByRole("alertdialog").getByRole("button", { name: "Remove" }).click();
+  await expect(page.getByText(`Removed the statement of ${period}. Import the right file next.`)).toBeVisible();
+  await expect(statements.getByRole("row")).toHaveCount(before);
+
+  // The same file comes in again, as a statement no longer there.
+  await choose();
+  await page.getByRole("button", { name: "Import statement" }).click();
+  await expect(page.getByRole("alertdialog")).not.toContainText("imported already");
+  await page.getByRole("alertdialog").getByRole("button", { name: "Import" }).click();
+  await expect(page.getByText(`Imported 1 line, ${us(firstOfThisMonth())} to ${us(today())}.`)).toBeVisible();
 });
 
 test("staff receive a payment with a note and the check's photo, choose the charges it pays first, and save and add another", async ({

@@ -1,6 +1,7 @@
 // Staff's bills and owners' money as the API sends them (src/pms/api/payables.py), and how
 // they read.
 import { day, lastMonth, money, sumMoney, usDate } from "./money";
+import type { AchReturned, CameBack, VoidedCheck } from "./payouts";
 
 // A bill's status (ADR 0010): entered (dated after today: nothing held yet), waiting for its owner,
 // ready to pay (held from the owner's balance), short (the balance can't cover it), partly paid,
@@ -86,6 +87,9 @@ export type BillPayment = {
   check_number: string | null;
   transfer_id: string;
   cleared_on: string | null;
+  // Its money came back into trust, and the checks of it voided (migration 20261116000400).
+  came_back?: CameBack | null;
+  voided_checks?: VoidedCheck[];
 };
 // Whom the email asking the owner for what their balance is short of goes to: null when they
 // have no email on file.
@@ -242,6 +246,9 @@ export type OwnerMoney = {
   // What the account owes the company back: its cover of a shortfall when a payment bounced
   // (docs/edge-cases.md M-060), less what was repaid.
   owed_to_company?: string;
+  // The owner's last ACH draw the bank returned, until their bank account or way of being paid is
+  // recorded again: Pay owners asks staff to check it before paying by ACH.
+  ach_returned?: AchReturned | null;
 };
 export type Fee = {
   account: string;

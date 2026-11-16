@@ -24,6 +24,7 @@ import { scopeParams, useScope } from "../scope";
 import { GoLink } from "./NeedsAttention";
 import type { Output } from "./PayOwnersPage";
 import { PayoutFiles } from "./PayoutFiles";
+import { SentPayouts } from "./PayoutsSent";
 import { STAFF_NAV } from "./staffNav";
 import { useRecord } from "./useRecord";
 
@@ -240,6 +241,7 @@ export function PayBillsPage({ me }: { me: Me }) {
         </Form>
       )}
       <PayoutFiles query={{ kind: "bills" }} runs={runs} />
+      <SentPayouts query={{ kind: "bills" }} title="Bill payments" runs={runs} onChange={() => setRuns((n) => n + 1)} />
       {prompt}
     </Shell>
   );
