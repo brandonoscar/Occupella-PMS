@@ -753,7 +753,7 @@ def record_items(
 ) -> bool:
     """Records what a connected account's report says, each part about the company's own: its
     state, an autopay's saved bank account or card, a payment's report, a dispute's."""
-    from pms.api import disputes  # it reads online_payments too
+    from pms.api import disputes, refunds  # they read online_payments too
 
     recorded = False
     for item in items:
@@ -772,6 +772,9 @@ def record_items(
         elif isinstance(item, payments.Event):
             if started_on(conn, pmc_id, partner.account, item.payment_id):
                 recorded = op.receive(conn, partner, item, pmc_id).recorded or recorded
+        elif isinstance(item, payments.Refund):
+            if started_on(conn, pmc_id, partner.account, item.payment_id):
+                recorded = refunds.record(conn, item, partner.name, pmc_id) or recorded
         elif started_on(conn, pmc_id, partner.account, item.payment_id):
             recorded = disputes.record(conn, item) or recorded
     return recorded

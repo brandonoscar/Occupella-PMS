@@ -3253,7 +3253,8 @@ BEGIN
     SELECT min(e.account_current_balance) INTO v_low
     FROM pgledger_transfers AS t
     JOIN pgledger_entries AS e ON e.transfer_id = t.id
-    WHERE t.metadata ->> 'key' = 'bounce/' || NEW.payment_key
+    WHERE t.metadata ->> 'key' = CASE WHEN NEW.payment_key LIKE 'refund/%' THEN NEW.payment_key
+                                      ELSE 'bounce/' || NEW.payment_key END
       AND e.account_id = NEW.ledger_account_id;
     IF v_low IS NULL THEN
         RAISE EXCEPTION 'trust: the company covers a returned payment only as it bounces: % '
@@ -4500,6 +4501,76 @@ BEGIN
     RETURN NEW;
 END;
 $$;
+
+
+--
+-- Name: trust_check_refund(); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.trust_check_refund() RETURNS trigger
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $_$
+DECLARE
+    v_payment uuid := coalesce(NEW.online_payment_id, NEW.owner_payment_id);
+    v_paid numeric;
+    v_back numeric;
+BEGIN
+    PERFORM pg_advisory_xact_lock(hashtext('trust_refunds'), hashtext(v_payment::text));
+    -- What its payer paid, once the partner said the bank paid it; and what came back already:
+    -- a return (all of it, or a dispute's part) and its refunds not failed.
+    SELECT s.paid, s.returned INTO v_paid, v_back
+    FROM (
+        SELECT p.amount + p.tenant_fee AS paid,
+               (SELECT coalesce(sum(coalesce(e.returned_amount, p.amount + p.tenant_fee)), 0)
+                FROM trust_online_payment_events AS e
+                WHERE e.payment_id = p.id AND e.kind = 'returned') AS returned
+        FROM trust_online_payments AS p
+        WHERE p.id = NEW.online_payment_id
+          AND EXISTS (SELECT 1 FROM trust_online_payment_events AS e
+                      WHERE e.payment_id = p.id AND e.kind = 'paid')
+        UNION ALL
+        SELECT p.amount,
+               (SELECT coalesce(sum(coalesce(e.returned_amount, p.amount)), 0)
+                FROM trust_owner_online_payment_events AS e
+                WHERE e.payment_id = p.id AND e.kind = 'returned')
+        FROM trust_owner_online_payments AS p
+        WHERE p.id = NEW.owner_payment_id
+          AND EXISTS (SELECT 1 FROM trust_owner_online_payment_events AS e
+                      WHERE e.payment_id = p.id AND e.kind = 'paid')
+    ) AS s;
+    IF v_paid IS NULL THEN
+        RAISE EXCEPTION 'trust: payment % is not paid, so nothing of it is refunded', v_payment
+            USING ERRCODE = 'check_violation';
+    END IF;
+    v_back := v_back + coalesce((
+        SELECT sum(r.amount) FROM trust_refunds AS r
+        LEFT JOIN trust_refund_outcomes AS o ON o.refund_id = r.id
+        WHERE v_payment IN (r.online_payment_id, r.owner_payment_id)
+          AND o.outcome IS DISTINCT FROM 'failed'
+    ), 0);
+    IF v_back + NEW.amount > v_paid THEN
+        RAISE EXCEPTION 'trust: only % of payment % is left to refund; % is more',
+            to_char(greatest(v_paid - v_back, 0), 'FM$999,999,990.00'), v_payment,
+            to_char(NEW.amount, 'FM$999,999,990.00')
+            USING ERRCODE = 'check_violation';
+    END IF;
+    -- The trust bank account its money went into (none while it isn't in the books).
+    PERFORM trust_require_signer(b.bank_account_id, trust_pmc_day(NEW.pmc_id, clock_timestamp()))
+    FROM (
+        SELECT a.bank_account_id
+        FROM pgledger_transfers AS t
+        JOIN trust_ledger_accounts AS a ON a.ledger_account_id = t.to_account_id
+        WHERE t.metadata ->> 'key' = 'payment/' || NEW.online_payment_id::text
+        UNION
+        SELECT a.bank_account_id
+        FROM trust_owner_online_payments AS p
+        JOIN trust_ledger_accounts AS a ON a.ledger_account_id = p.ledger_account_id
+        WHERE p.id = NEW.owner_payment_id
+    ) AS b;
+    RETURN NEW;
+END;
+$_$;
 
 
 --
@@ -6041,6 +6112,122 @@ BEGIN
             'payment_key', v_key,
             'request_key', p_request_key,
             'memo', 'Covered by the company for a returned payment (owed back to the company)'
+        )
+    ) AS p;
+    RETURN v_total;
+END;
+$$;
+
+
+--
+-- Name: trust_cover_take_back(uuid, text, text, text[], numeric[], text, timestamp with time zone); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.trust_cover_take_back(p_pmc_id uuid, p_payment text, p_covered text, p_accounts text[], p_amounts numeric[], p_request_key text, p_event_at timestamp with time zone) RETURNS numeric
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
+DECLARE
+    v_staff uuid := nullif(current_setting('trust.staff_id', true), '')::uuid;
+    v_payment pgledger_transfers;
+    v_key text;
+    v_kept text;
+    v_first text;
+    v_earlier text;
+    v_n integer;
+    v_account trust_ledger_accounts;
+    v_held numeric;
+    v_short numeric;
+    v_requests transfer_request[] := ARRAY[]::transfer_request[];
+    v_total numeric := 0::numeric;
+BEGIN
+    IF v_staff IS NULL THEN
+        RAISE EXCEPTION 'trust: name the staff member who covers an owner''s shortfall'
+            USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+    IF NOT trust_staff_may(p_pmc_id, v_staff, 'rent') THEN
+        RAISE EXCEPTION 'trust: staff member % may not record rent work, so not a cover', v_staff
+            USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    IF coalesce(p_request_key, '') = '' OR length(p_request_key) > 200 THEN
+        RAISE EXCEPTION 'trust: a cover needs a request key, so a retry can''t cover twice'
+            USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+    SELECT t.* INTO v_payment
+    FROM pgledger_transfers AS t
+    JOIN trust_ledger_accounts AS a ON a.ledger_account_id = t.to_account_id
+    WHERE t.id = p_payment AND a.pmc_id = p_pmc_id AND t.metadata ->> 'kind' = 'tenant payment';
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'trust: % is not a tenant''s payment in PMC %', p_payment, p_pmc_id
+            USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+    v_key := v_payment.metadata ->> 'key';
+    IF p_covered IS DISTINCT FROM 'bounce/' || v_key AND NOT EXISTS (
+        SELECT 1 FROM trust_refunds AS r
+        WHERE r.pmc_id = p_pmc_id AND 'refund/' || r.id::text = p_covered
+          AND 'payment/' || r.online_payment_id::text = v_key
+    ) OR cardinality(p_accounts) IS DISTINCT FROM cardinality(p_amounts) THEN
+        RAISE EXCEPTION 'trust: % is not the return or a refund of payment %', p_covered, p_payment
+            USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+    -- A return's advance is kept under the payment's key, as trust_cover_returned_payment's.
+    v_kept := CASE WHEN p_covered LIKE 'refund/%' THEN p_covered ELSE v_key END;
+    PERFORM pg_advisory_xact_lock(hashtextextended('company cover of ' || v_kept, 0));
+    SELECT t.id INTO v_first FROM pgledger_transfers AS t
+    WHERE t.metadata ->> 'key' = v_key ORDER BY t.created_at, t.id LIMIT 1;
+
+    -- A retry: the same request key returns what it advanced; another posting's is refused.
+    SELECT min(v.payment_key) INTO v_earlier FROM trust_company_advances AS v
+    WHERE v.pmc_id = p_pmc_id AND v.request_key = p_request_key;
+    IF v_earlier IS NOT NULL THEN
+        IF v_earlier <> v_kept THEN
+            RAISE EXCEPTION 'trust: request key % already covered another posting', p_request_key
+                USING ERRCODE = 'unique_violation';
+        END IF;
+        RETURN (SELECT sum(v.amount) FROM trust_company_advances AS v
+                WHERE v.pmc_id = p_pmc_id AND v.request_key = p_request_key);
+    END IF;
+    IF EXISTS (SELECT 1 FROM trust_company_advances AS v
+               WHERE v.pmc_id = p_pmc_id AND v.payment_key = v_kept)
+       OR EXISTS (SELECT 1 FROM trust_idempotency_keys AS k
+                  WHERE k.pmc_id = p_pmc_id AND k.idempotency_key = p_covered) THEN
+        RAISE EXCEPTION 'trust: % is covered or in the books already', p_covered
+            USING ERRCODE = 'unique_violation';
+    END IF;
+
+    FOR v_n IN 1 .. coalesce(cardinality(p_accounts), 0) LOOP
+        v_account := trust_lock_owner_account(p_pmc_id, p_accounts[v_n]);
+        SELECT l.balance INTO v_held FROM pgledger_accounts AS l
+        WHERE l.id = v_account.ledger_account_id FOR NO KEY UPDATE;
+        v_short := greatest(p_amounts[v_n] - v_held, 0::numeric);
+        -- An account the covered posting doesn't take to exactly zero fails the check at commit.
+        CONTINUE WHEN v_short = 0::numeric;
+        v_requests := v_requests || (
+            (SELECT c.ledger_account_id FROM trust_ledger_accounts AS c
+             WHERE c.bank_account_id = v_account.bank_account_id AND c.kind = 'bank_cash'),
+            v_account.ledger_account_id, v_short
+        )::transfer_request;
+        v_total := v_total + v_short;
+    END LOOP;
+    IF cardinality(v_requests) = 0 THEN
+        RETURN 0::numeric;  -- nothing is short: the posting goes in as it is
+    END IF;
+    INSERT INTO trust_company_advances (
+        pmc_id, request_key, payment_key, payment_transfer_id, ledger_account_id, amount,
+        transfer_id, recorded_by
+    )
+    SELECT p_pmc_id, p_request_key, v_kept, v_first, p.to_account_id, p.amount, p.id, v_staff
+    FROM trust_post_transfers(
+        p_pmc_id,
+        'advance/' || p_covered,
+        v_requests,
+        p_event_at,
+        jsonb_build_object(
+            'key', 'advance/' || p_covered,
+            'kind', 'company advance',
+            'payment_key', v_key,
+            'request_key', p_request_key,
+            'memo', 'Covered by the company for money a payment gave back (owed back to the company)'
         )
     ) AS p;
     RETURN v_total;
@@ -13491,7 +13678,11 @@ BEGIN
         WHERE c.lease_id = p_lease_id AND tr.event_at < v_cutoff
         GROUP BY tr.id, tr.event_at, tr.metadata
         UNION ALL
-        SELECT (tr.event_at AT TIME ZONE 'UTC')::date, 3, tr.event_at, tr.id, 'bounced payment',
+        -- What a payment gave back of the charges it paid: a bounce, or a refund (migration
+        -- 20261116000100), the money back to the tenant.
+        SELECT (tr.event_at AT TIME ZONE 'UTC')::date, 3, tr.event_at, tr.id,
+               CASE WHEN coalesce(tr.metadata ->> 'back_of', tr.metadata ->> 'kind')
+                         = 'payment refunded' THEN 'refund' ELSE 'bounced payment' END,
                tr.metadata ->> 'memo', 0, -sum(r.amount)
         FROM trust_payment_reversals AS r
         JOIN trust_charges AS c ON c.id = r.charge_id
@@ -18274,6 +18465,7 @@ CREATE TABLE public.trust_emails (
     reserve_event_id uuid,
     alert_id uuid,
     autopay_id uuid,
+    refund_id uuid,
     CONSTRAINT trust_emails_body_check CHECK (((body <> ''::text) AND (length(body) <= 10000))),
     CONSTRAINT trust_emails_subject_check CHECK (((subject <> ''::text) AND (length(subject) <= 200))),
     CONSTRAINT trust_emails_to_address_check CHECK (((to_address <> ''::text) AND (length(to_address) <= 320)))
@@ -19446,6 +19638,7 @@ CREATE TABLE public.trust_online_payment_events (
     partner_fee numeric,
     happened_at timestamp with time zone NOT NULL,
     created_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    returned_amount numeric,
     CONSTRAINT trust_online_payment_events_check CHECK (((kind = 'paid'::text) = (partner_fee IS NOT NULL))),
     CONSTRAINT trust_online_payment_events_kind_check CHECK ((kind = ANY (ARRAY['paid'::text, 'failed'::text, 'returned'::text, 'expired'::text]))),
     CONSTRAINT trust_online_payment_events_partner_event_check CHECK (((length(partner_event) >= 1) AND (length(partner_event) <= 200))),
@@ -19637,6 +19830,7 @@ CREATE TABLE public.trust_owner_online_payment_events (
     partner_fee numeric,
     happened_at timestamp with time zone NOT NULL,
     created_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    returned_amount numeric,
     CONSTRAINT trust_owner_online_payment_events_check CHECK (((kind = 'paid'::text) = (partner_fee IS NOT NULL))),
     CONSTRAINT trust_owner_online_payment_events_kind_check CHECK ((kind = ANY (ARRAY['paid'::text, 'failed'::text, 'returned'::text, 'expired'::text]))),
     CONSTRAINT trust_owner_online_payment_events_partner_event_check CHECK (((length(partner_event) >= 1) AND (length(partner_event) <= 200))),
@@ -20306,6 +20500,48 @@ CREATE TABLE public.trust_recurring_work_orders (
     CONSTRAINT trust_recurring_work_orders_every_months_check CHECK (((every_months >= 1) AND (every_months <= 12))),
     CONSTRAINT trust_recurring_work_orders_priority_check CHECK ((priority = ANY (ARRAY['low'::text, 'normal'::text, 'high'::text, 'urgent'::text]))),
     CONSTRAINT trust_recurring_work_orders_summary_check CHECK (((summary ~ '\S'::text) AND (length(summary) <= 500)))
+);
+
+
+--
+-- Name: trust_refund_outcomes; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.trust_refund_outcomes (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    pmc_id uuid NOT NULL,
+    refund_id uuid NOT NULL,
+    outcome text NOT NULL,
+    partner_event text NOT NULL,
+    happened_at timestamp with time zone NOT NULL,
+    created_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    CONSTRAINT trust_refund_outcomes_outcome_check CHECK ((outcome = ANY (ARRAY['succeeded'::text, 'failed'::text]))),
+    CONSTRAINT trust_refund_outcomes_partner_event_check CHECK (((length(partner_event) >= 1) AND (length(partner_event) <= 200)))
+);
+
+
+--
+-- Name: trust_refunds; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.trust_refunds (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    pmc_id uuid NOT NULL,
+    online_payment_id uuid,
+    owner_payment_id uuid,
+    amount numeric NOT NULL,
+    partner_refund text NOT NULL,
+    request_id uuid,
+    charges uuid[] DEFAULT '{}'::uuid[] NOT NULL,
+    cover_shortfall boolean DEFAULT false NOT NULL,
+    recorded_by uuid,
+    created_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    CONSTRAINT trust_refunds_amount_check CHECK (((amount > (0)::numeric) AND (amount <= (101000)::numeric) AND (amount = round(amount, 2)))),
+    CONSTRAINT trust_refunds_charges_check CHECK ((cardinality(charges) <= 50)),
+    CONSTRAINT trust_refunds_check CHECK ((num_nonnulls(online_payment_id, owner_payment_id) = 1)),
+    CONSTRAINT trust_refunds_check1 CHECK (((owner_payment_id IS NULL) OR ((cardinality(charges) = 0) AND (NOT cover_shortfall)))),
+    CONSTRAINT trust_refunds_check2 CHECK (((request_id IS NOT NULL) OR ((cardinality(charges) = 0) AND (NOT cover_shortfall)))),
+    CONSTRAINT trust_refunds_partner_refund_check CHECK (((length(partner_refund) >= 1) AND (length(partner_refund) <= 200)))
 );
 
 
@@ -22670,7 +22906,7 @@ ALTER TABLE public.trust_emails
 --
 
 ALTER TABLE public.trust_emails
-    ADD CONSTRAINT trust_emails_kind_check CHECK ((kind = ANY (ARRAY['bill_approval'::text, 'invite'::text, 'password_reset'::text, 'message'::text, 'rent_reminder'::text, 'late_notice'::text, 'owner_statement'::text, 'work_order'::text, 'adverse_action'::text, 'emergency_request'::text, 'signing_request'::text, 'payment_receipt'::text, 'deposit_statement'::text, 'reserve_low'::text, 'admin_alert'::text, 'autopay_payment'::text, 'autopay_stopped'::text, 'autopay_not_sent'::text, 'bill_funds_needed'::text]))) NOT VALID;
+    ADD CONSTRAINT trust_emails_kind_check CHECK ((kind = ANY (ARRAY['bill_approval'::text, 'invite'::text, 'password_reset'::text, 'message'::text, 'rent_reminder'::text, 'late_notice'::text, 'owner_statement'::text, 'work_order'::text, 'adverse_action'::text, 'emergency_request'::text, 'signing_request'::text, 'payment_receipt'::text, 'deposit_statement'::text, 'reserve_low'::text, 'admin_alert'::text, 'autopay_payment'::text, 'autopay_stopped'::text, 'autopay_not_sent'::text, 'bill_funds_needed'::text, 'payment_refund'::text]))) NOT VALID;
 
 
 --
@@ -22711,8 +22947,9 @@ CASE kind
     WHEN 'autopay_payment'::text THEN ((tenant_id IS NOT NULL) AND (lease_id IS NOT NULL) AND (autopay_id IS NOT NULL) AND (period IS NOT NULL) AND (num_nonnulls(owner_id, vendor_id, staff_id) = 0))
     WHEN 'autopay_not_sent'::text THEN ((tenant_id IS NOT NULL) AND (lease_id IS NOT NULL) AND (autopay_id IS NOT NULL) AND (period IS NOT NULL) AND (num_nonnulls(owner_id, vendor_id, staff_id) = 0))
     WHEN 'autopay_stopped'::text THEN ((tenant_id IS NOT NULL) AND (lease_id IS NOT NULL) AND (autopay_id IS NOT NULL) AND (num_nonnulls(owner_id, vendor_id, staff_id) = 0))
+    WHEN 'payment_refund'::text THEN ((tenant_id IS NOT NULL) AND (lease_id IS NOT NULL) AND (refund_id IS NOT NULL) AND (num_nonnulls(owner_id, vendor_id, staff_id) = 0))
     ELSE ((tenant_id IS NULL) AND (vendor_id IS NULL) AND (staff_id IS NULL))
-END AND ((kind = 'message'::text) = (sent_by IS NOT NULL)) AND ((kind = ANY (ARRAY['invite'::text, 'password_reset'::text, 'signing_request'::text])) = needs_link) AND ((kind = ANY (ARRAY['rent_reminder'::text, 'late_notice'::text, 'payment_receipt'::text, 'deposit_statement'::text, 'autopay_payment'::text, 'autopay_stopped'::text, 'autopay_not_sent'::text])) = (lease_id IS NOT NULL)) AND ((kind = 'late_notice'::text) = (charge_id IS NOT NULL)) AND ((kind = ANY (ARRAY['rent_reminder'::text, 'owner_statement'::text, 'autopay_payment'::text, 'autopay_not_sent'::text])) = (period IS NOT NULL)) AND ((kind = 'owner_statement'::text) <= (period = (date_trunc('month'::text, (period)::timestamp with time zone))::date)) AND ((kind = 'work_order'::text) = (work_order_step_id IS NOT NULL)) AND ((kind = 'adverse_action'::text) = ((application_id IS NOT NULL) AND (applicant_id IS NOT NULL))) AND ((kind = 'emergency_request'::text) = (request_id IS NOT NULL)) AND ((kind = 'signing_request'::text) = ((offer_id IS NOT NULL) OR (signer_position IS NOT NULL))) AND ((kind = 'payment_receipt'::text) = (transfer_id IS NOT NULL)) AND ((kind = ANY (ARRAY['autopay_payment'::text, 'autopay_stopped'::text, 'autopay_not_sent'::text])) = (autopay_id IS NOT NULL)))) NOT VALID;
+END AND ((kind = 'message'::text) = (sent_by IS NOT NULL)) AND ((kind = ANY (ARRAY['invite'::text, 'password_reset'::text, 'signing_request'::text])) = needs_link) AND ((kind = ANY (ARRAY['rent_reminder'::text, 'late_notice'::text, 'payment_receipt'::text, 'deposit_statement'::text, 'autopay_payment'::text, 'autopay_stopped'::text, 'autopay_not_sent'::text, 'payment_refund'::text])) = (lease_id IS NOT NULL)) AND ((kind = 'late_notice'::text) = (charge_id IS NOT NULL)) AND ((kind = ANY (ARRAY['rent_reminder'::text, 'owner_statement'::text, 'autopay_payment'::text, 'autopay_not_sent'::text])) = (period IS NOT NULL)) AND ((kind = 'owner_statement'::text) <= (period = (date_trunc('month'::text, (period)::timestamp with time zone))::date)) AND ((kind = 'work_order'::text) = (work_order_step_id IS NOT NULL)) AND ((kind = 'adverse_action'::text) = ((application_id IS NOT NULL) AND (applicant_id IS NOT NULL))) AND ((kind = 'emergency_request'::text) = (request_id IS NOT NULL)) AND ((kind = 'signing_request'::text) = ((offer_id IS NOT NULL) OR (signer_position IS NOT NULL))) AND ((kind = 'payment_receipt'::text) = (transfer_id IS NOT NULL)) AND ((kind = ANY (ARRAY['autopay_payment'::text, 'autopay_stopped'::text, 'autopay_not_sent'::text])) = (autopay_id IS NOT NULL)) AND ((kind = 'payment_refund'::text) = (refund_id IS NOT NULL)))) NOT VALID;
 
 
 --
@@ -23644,6 +23881,14 @@ ALTER TABLE ONLY public.trust_on_call_staff
 
 
 --
+-- Name: trust_online_payment_events trust_online_payment_events_part; Type: CHECK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE public.trust_online_payment_events
+    ADD CONSTRAINT trust_online_payment_events_part CHECK (((returned_amount IS NULL) OR ((kind = 'returned'::text) AND (returned_amount > (0)::numeric) AND (returned_amount = round(returned_amount, 2))))) NOT VALID;
+
+
+--
 -- Name: trust_online_payment_events trust_online_payment_events_payment_id_kind_key; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -23785,6 +24030,14 @@ ALTER TABLE ONLY public.trust_owner_held_deposits
 
 ALTER TABLE ONLY public.trust_owner_held_deposits
     ADD CONSTRAINT trust_owner_held_deposits_pmc_id_id_key UNIQUE (pmc_id, id);
+
+
+--
+-- Name: trust_owner_online_payment_events trust_owner_online_payment_events_part; Type: CHECK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE public.trust_owner_online_payment_events
+    ADD CONSTRAINT trust_owner_online_payment_events_part CHECK (((returned_amount IS NULL) OR ((kind = 'returned'::text) AND (returned_amount > (0)::numeric) AND (returned_amount = round(returned_amount, 2))))) NOT VALID;
 
 
 --
@@ -24321,6 +24574,54 @@ ALTER TABLE ONLY public.trust_recurring_work_orders
 
 ALTER TABLE ONLY public.trust_recurring_work_orders
     ADD CONSTRAINT trust_recurring_work_orders_pmc_id_id_key UNIQUE (pmc_id, id);
+
+
+--
+-- Name: trust_refund_outcomes trust_refund_outcomes_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_refund_outcomes
+    ADD CONSTRAINT trust_refund_outcomes_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: trust_refund_outcomes trust_refund_outcomes_refund_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_refund_outcomes
+    ADD CONSTRAINT trust_refund_outcomes_refund_id_key UNIQUE (refund_id);
+
+
+--
+-- Name: trust_refunds trust_refunds_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_refunds
+    ADD CONSTRAINT trust_refunds_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: trust_refunds trust_refunds_pmc_id_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_refunds
+    ADD CONSTRAINT trust_refunds_pmc_id_id_key UNIQUE (pmc_id, id);
+
+
+--
+-- Name: trust_refunds trust_refunds_pmc_id_partner_refund_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_refunds
+    ADD CONSTRAINT trust_refunds_pmc_id_partner_refund_key UNIQUE (pmc_id, partner_refund);
+
+
+--
+-- Name: trust_refunds trust_refunds_pmc_id_request_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_refunds
+    ADD CONSTRAINT trust_refunds_pmc_id_request_id_key UNIQUE (pmc_id, request_id);
 
 
 --
@@ -26112,6 +26413,13 @@ CREATE UNIQUE INDEX trust_emails_one_payment_receipt ON public.trust_emails USIN
 
 
 --
+-- Name: trust_emails_one_payment_refund; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE UNIQUE INDEX trust_emails_one_payment_refund ON public.trust_emails USING btree (tenant_id, refund_id) WHERE (kind = 'payment_refund'::text);
+
+
+--
 -- Name: trust_emails_one_per_bill_approval; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -27404,6 +27712,27 @@ CREATE INDEX trust_recurring_work_orders_unit ON public.trust_recurring_work_ord
 --
 
 CREATE INDEX trust_recurring_work_orders_vendor ON public.trust_recurring_work_orders USING btree (pmc_id, vendor_id);
+
+
+--
+-- Name: trust_refunds_online_payment; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX trust_refunds_online_payment ON public.trust_refunds USING btree (online_payment_id);
+
+
+--
+-- Name: trust_refunds_owner_payment; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX trust_refunds_owner_payment ON public.trust_refunds USING btree (owner_payment_id);
+
+
+--
+-- Name: trust_refunds_recorded_by; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX trust_refunds_recorded_by ON public.trust_refunds USING btree (pmc_id, recorded_by);
 
 
 --
@@ -29521,6 +29850,20 @@ CREATE TRIGGER trust_append_only BEFORE DELETE OR UPDATE OR TRUNCATE ON public.t
 
 
 --
+-- Name: trust_refund_outcomes trust_append_only; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trust_append_only BEFORE DELETE OR UPDATE OR TRUNCATE ON public.trust_refund_outcomes FOR EACH STATEMENT EXECUTE FUNCTION public.trust_refuse_ledger_rewrite();
+
+
+--
+-- Name: trust_refunds trust_append_only; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trust_append_only BEFORE DELETE OR UPDATE OR TRUNCATE ON public.trust_refunds FOR EACH STATEMENT EXECUTE FUNCTION public.trust_refuse_ledger_rewrite();
+
+
+--
 -- Name: trust_rent_assistance trust_append_only; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -31369,6 +31712,20 @@ CREATE TRIGGER trust_audit AFTER INSERT OR DELETE OR UPDATE ON public.trust_recu
 
 
 --
+-- Name: trust_refund_outcomes trust_audit; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trust_audit AFTER INSERT OR DELETE OR UPDATE ON public.trust_refund_outcomes FOR EACH ROW EXECUTE FUNCTION public.trust_audit();
+
+
+--
+-- Name: trust_refunds trust_audit; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trust_audit AFTER INSERT OR DELETE OR UPDATE ON public.trust_refunds FOR EACH ROW EXECUTE FUNCTION public.trust_audit();
+
+
+--
 -- Name: trust_rent_assistance trust_audit; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -32076,6 +32433,13 @@ CREATE TRIGGER trust_check_recurring_bill BEFORE INSERT ON public.trust_recurrin
 
 
 --
+-- Name: trust_refunds trust_check_refund; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trust_check_refund BEFORE INSERT ON public.trust_refunds FOR EACH ROW EXECUTE FUNCTION public.trust_check_refund();
+
+
+--
 -- Name: trust_maintenance_request_cancellations trust_check_request_change; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -32241,6 +32605,13 @@ CREATE TRIGGER trust_disburse BEFORE INSERT ON public.trust_owner_fees FOR EACH 
 --
 
 CREATE TRIGGER trust_disburse BEFORE INSERT ON public.trust_pmc_fee_withdrawals FOR EACH ROW EXECUTE FUNCTION public.trust_check_staff_role('disburse', 'pay out money');
+
+
+--
+-- Name: trust_refunds trust_disburse; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trust_disburse BEFORE INSERT ON public.trust_refunds FOR EACH ROW EXECUTE FUNCTION public.trust_check_staff_role('disburse', 'refund a payment');
 
 
 --
@@ -33200,6 +33571,13 @@ CREATE TRIGGER trust_recorded_by BEFORE INSERT ON public.trust_recurring_work_or
 --
 
 CREATE TRIGGER trust_recorded_by BEFORE INSERT ON public.trust_recurring_work_orders FOR EACH ROW EXECUTE FUNCTION public.trust_name_recorder();
+
+
+--
+-- Name: trust_refunds trust_recorded_by; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trust_recorded_by BEFORE INSERT ON public.trust_refunds FOR EACH ROW EXECUTE FUNCTION public.trust_name_recorder();
 
 
 --
@@ -36065,6 +36443,14 @@ ALTER TABLE ONLY public.trust_emails
 
 
 --
+-- Name: trust_emails trust_emails_refund; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_emails
+    ADD CONSTRAINT trust_emails_refund FOREIGN KEY (pmc_id, refund_id) REFERENCES public.trust_refunds(pmc_id, id) NOT VALID;
+
+
+--
 -- Name: trust_emails trust_emails_transfer_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -38809,6 +39195,46 @@ ALTER TABLE ONLY public.trust_recurring_work_orders
 
 
 --
+-- Name: trust_refund_outcomes trust_refund_outcomes_pmc_id_refund_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_refund_outcomes
+    ADD CONSTRAINT trust_refund_outcomes_pmc_id_refund_id_fkey FOREIGN KEY (pmc_id, refund_id) REFERENCES public.trust_refunds(pmc_id, id);
+
+
+--
+-- Name: trust_refunds trust_refunds_pmc_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_refunds
+    ADD CONSTRAINT trust_refunds_pmc_id_fkey FOREIGN KEY (pmc_id) REFERENCES public.trust_pmcs(pmc_id);
+
+
+--
+-- Name: trust_refunds trust_refunds_pmc_id_online_payment_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_refunds
+    ADD CONSTRAINT trust_refunds_pmc_id_online_payment_id_fkey FOREIGN KEY (pmc_id, online_payment_id) REFERENCES public.trust_online_payments(pmc_id, id);
+
+
+--
+-- Name: trust_refunds trust_refunds_pmc_id_owner_payment_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_refunds
+    ADD CONSTRAINT trust_refunds_pmc_id_owner_payment_id_fkey FOREIGN KEY (pmc_id, owner_payment_id) REFERENCES public.trust_owner_online_payments(pmc_id, id);
+
+
+--
+-- Name: trust_refunds trust_refunds_pmc_id_recorded_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_refunds
+    ADD CONSTRAINT trust_refunds_pmc_id_recorded_by_fkey FOREIGN KEY (pmc_id, recorded_by) REFERENCES public.trust_staff(pmc_id, id);
+
+
+--
 -- Name: trust_rent_assistance trust_rent_assistance_pmc_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -40322,4 +40748,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261115000240'),
     ('20261115000310'),
     ('20261115000320'),
-    ('20261115000400');
+    ('20261115000400'),
+    ('20261116000100');

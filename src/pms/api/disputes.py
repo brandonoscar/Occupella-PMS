@@ -171,13 +171,16 @@ def reinstate(conn: psycopg.Connection[Any], row: op.Row, day: date) -> None:
     """The payment recorded again as it first was: the property's owners as then, or the owner's
     account it went to when staff chose one (docs/edge-cases.md P-040)."""
 
+    # What came back of it: all of it, or a dispute's part (P-167).
+    amount = posted_amount(conn, row.pmc_id, op.bounce_key(row.id)) or row.amount
+
     def again(account: str | None) -> None:
         rent.record_payment(
             conn,
             row.pmc_id,
             row.lease_id,
             reinstated_request(row.id),
-            row.amount,
+            amount,
             op.open_day(conn, row, day),
             reference=row.partner_ref,
             method="online",
@@ -229,7 +232,7 @@ def settle_tenant(conn: psycopg.Connection[Any], row: op.Row, on: date | None = 
             row.pmc_id,
             bank,
             tenant_fee_again_key(row.id),
-            row.tenant_fee,
+            posted_amount(conn, row.pmc_id, op.tenant_fee_back_key(row.id)) or ZERO,
             day,
             f"Processing fee back with a dispute won – {memo}",
         )
@@ -283,7 +286,14 @@ def settle_owner(
         conn,
         lambda: conn.execute(
             "SELECT trust_record_owner_contribution(%s, %s, %s, %s, %s, %s)",
-            (row.pmc_id, row.account, key, row.amount, rent.at(won_on), "Dispute won: paid back"),
+            (
+                row.pmc_id,
+                row.account,
+                key,
+                posted_amount(conn, row.pmc_id, owner_payments.return_key(row.id)) or row.amount,
+                rent.at(won_on),
+                "Dispute won: paid back",
+            ),
         ),
     ):
         return

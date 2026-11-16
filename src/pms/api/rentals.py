@@ -784,6 +784,7 @@ LedgerKind = Literal[
     "credit",
     "payment",
     "bounced payment",
+    "refund",
     "memo",
 ]
 # The tenant ledger's memo lines, which change no balance: a deposit the owner holds, outside
@@ -879,6 +880,7 @@ LEDGER_WORDS = {
     "credit": "Credit",
     "payment": "Payment",
     "bounced payment": "Bounced payment",
+    "refund": "Refund",
     "memo": "Memo",
 }
 
@@ -923,7 +925,8 @@ def lease_ledger(
         if item == "payment":
             transfer_id, reference, bounced = next(payments)
             kind = item
-        elif item == "bounced payment":
+        elif item in ("bounced payment", "refund"):
+            # A bounce or a refund (migration 20261116000100): what it gave back of a payment.
             transfer_id, kind = next(bounces), item
         elif item in MEMO_ITEMS:
             kind = "memo"

@@ -397,7 +397,7 @@ dispute_fees = payments.dispute_fees
 cents_of = payments.cents_of
 
 
-Item = payments.Event | payments.Saved | Dispute | AccountState
+Item = payments.Event | payments.Saved | Dispute | payments.Refund | AccountState
 
 
 @dataclass(frozen=True)
@@ -421,6 +421,7 @@ CONNECT_EVENTS = tuple(
             "account.updated",
             "charge.dispute.closed",
             "charge.dispute.funds_reinstated",
+            *payments.REFUND_EVENTS,
         }
     )
 )
@@ -532,6 +533,11 @@ class StripeConnected(payments.StripePartner):
     platform's Connect webhook, never one of the company's own."""
 
     name = "stripe_connect"
+    # A refund of a direct charge comes out of the company's Stripe balance; Occupella keeps its
+    # application fee, as Stripe keeps its own fee: nothing comes back that the books would need
+    # to count, and what a refunded payment cost the company is the same either way (the
+    # founder's call to change; docs/adr/0014-stripe-connect.md).
+    refund_extra = (("refund_application_fee", "false"),)
 
     def __init__(
         self, secret_key: str, webhook_secret: str, account: str, conn: Any = None
@@ -677,6 +683,8 @@ class StripeConnected(payments.StripePartner):
             return [] if saved is None else [saved]
         if kind.startswith("charge.dispute."):
             return self.dispute(report)
+        if kind in payments.REFUND_EVENTS:
+            return list(self.refund_reports(kind, subject, report.event_id, report.happened_at))
         paid_kind = payments.STRIPE_KINDS.get(kind)
         if paid_kind is None:
             return []
@@ -869,6 +877,14 @@ class FakeConnected:
 
     def event(self, body: bytes, headers: Mapping[str, str]) -> payments.Event | None:
         raise payments.NotTheirs("the fake platform reports through its own pages")
+
+    def refund(
+        self, payment_id: UUID, ref: str, amount: Decimal, refund_id: UUID, idempotency_key: str
+    ) -> payments.Refund:
+        return payments.fake_refund(payment_id, amount, refund_id)
+
+    def refund_status(self, payment_id: UUID, ref: str, now: datetime) -> payments.Refund | None:
+        return None  # the fake platform's refunds succeed at once
 
 
 class FakePlatform:

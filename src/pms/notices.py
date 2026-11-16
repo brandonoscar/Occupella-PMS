@@ -557,6 +557,47 @@ def write_payment_receipts(
     return written
 
 
+def write_refund_notices(
+    conn: psycopg.Connection[Any],
+    pmc_id: UUID,
+    lease_id: UUID,
+    refund_id: UUID,
+    amount: Decimal,
+    paid: Decimal,
+    received_on: date,
+) -> int:
+    """Tells each tenant of the lease who paid that a refund of their payment online is on its
+    way (migration 20261116000100), once per tenant and refund, in the caller's transaction."""
+    company = company_of(conn, pmc_id)
+    written = 0
+    rows = conn.execute(PAYERS, {"pmc": pmc_id, "lease": lease_id, "day": received_on})
+    for tenant, name, prop, unit in rows.fetchall():
+        to = address(conn, pmc_id, "tenant", tenant)
+        if to is None:
+            continue
+        body = (
+            f"Hello {name},\n\n"
+            f"{company} is refunding {email.dollars(amount)} of your payment of "
+            f"{email.dollars(paid)} made online on {us(received_on)} for {home(prop, unit)}. "
+            "It goes back the way you paid, and your bank or card shows it within a few business "
+            f"days.\n\n{company}\n"
+        )
+        written += _insert(
+            conn,
+            pmc_id,
+            "payment_refund",
+            {
+                "tenant_id": tenant,
+                "lease_id": lease_id,
+                "refund_id": refund_id,
+                "to_address": to,
+                "subject": one_line(f"A refund of {email.dollars(amount)} is on its way"),
+                "body": body,
+            },
+        )
+    return written
+
+
 # A lease's tenants, each with the home the statement is about (migration 0120).
 STATEMENT_TO = """
 SELECT lt.tenant_id, t.display_name, p.display_name, trust_unit_shown(u.id)

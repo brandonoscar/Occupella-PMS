@@ -172,6 +172,8 @@ def test_every_kind_with_a_button_is_a_kind_of_email(conn):
         "payment_receipt",
         "admin_alert",
         "deposit_statement",
+        # A refund on its way back to the tenant: it says so, and asks nothing.
+        "payment_refund",
     }
 
 

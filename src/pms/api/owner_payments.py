@@ -215,13 +215,16 @@ def record_return(conn: psycopg.Connection[Any], row: Row, day: date) -> bool:
     if not contributed(conn, row):
         return False
     bank = where(conn, row.account).bank
+    # All of it, or the part that came back (a dispute for part of it, P-167).
+    part = online.returned_part(conn, "trust_owner_online_payment_events", row.id)
+    amount = row.amount if part is None else min(part, row.amount)
     return online.attempt(
         conn,
         lambda: rent.post(
             conn,
             row.pmc_id,
             key,
-            [(row.account, rent.cash_of(conn, bank), row.amount)],
+            [(row.account, rent.cash_of(conn, bank), amount)],
             open_day(conn, bank, day),
             {
                 "key": key,
@@ -251,6 +254,9 @@ def settle(conn: psycopg.Connection[Any], row: Row, on: date | None = None) -> N
     from pms.api import disputes  # a card dispute through Connect, after its return (ADR 0014)
 
     disputes.settle_owner(conn, row, on)
+    from pms.api import refunds  # a refund staff asked for, or one made at the partner
+
+    refunds.settle_owner(conn, row, on)
 
 
 def apply(conn: psycopg.Connection[Any], event: payments.Event, partner: str) -> bool:
@@ -265,9 +271,17 @@ def apply(conn: psycopg.Connection[Any], event: payments.Event, partner: str) ->
         with conn.transaction():
             conn.execute(
                 "INSERT INTO trust_owner_online_payment_events (pmc_id, payment_id, kind,"
-                " partner_event, partner_fee, happened_at) VALUES (%s, %s, %s, %s, %s, %s)"
-                " ON CONFLICT (payment_id, kind) DO NOTHING",
-                (row.pmc_id, row.id, event.kind, event.event_id, event.fee, event.happened_at),
+                " partner_event, partner_fee, happened_at, returned_amount)"
+                " VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT (payment_id, kind) DO NOTHING",
+                (
+                    row.pmc_id,
+                    row.id,
+                    event.kind,
+                    event.event_id,
+                    event.fee,
+                    event.happened_at,
+                    event.amount if event.kind == "returned" else None,
+                ),
             )
     except psycopg.errors.CheckViolation:
         online.refuse_too_soon(conn, "trust_owner_online_payment_events", row.id, event.kind)

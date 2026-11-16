@@ -1,7 +1,7 @@
 """A tenant's payment receipt (the founder's review, q029): one PDF per payment, for staff to print
 from the lease's ledger and for the tenant to download in the portal. It says who paid, for which
 home, the day, the amount and how it came, what it paid of each charge, what was held as prepaid
-rent, and, once it came back, that it bounced; signed with the company's name and address. It
+rent, once it came back, that it bounced, and each refund of it; signed with the company's name and address. It
 reads what was recorded and moves no money.
 """
 
@@ -77,6 +77,16 @@ JOIN trust_charges AS c ON c.id = cp.charge_id
 WHERE cp.transfer_id = ANY(%s)
 ORDER BY c.due_on, c.id
 """
+# A payment online's refunds in the books (migration 20261116000100), as each was booked.
+REFUNDED = """
+SELECT r.amount, o.happened_at
+FROM trust_refunds AS r
+JOIN trust_refund_outcomes AS o ON o.refund_id = r.id AND o.outcome = 'succeeded'
+WHERE r.pmc_id = %s AND 'payment/' || r.online_payment_id::text = %s
+  AND EXISTS (SELECT 1 FROM pgledger_transfers AS t
+              WHERE t.metadata ->> 'key' = 'refund/' || r.id::text)
+ORDER BY o.happened_at, r.id
+"""
 BOUNCED = """
 SELECT min(t.event_at)
 FROM pgledger_transfers AS t
@@ -120,6 +130,14 @@ def receipt_of(conn: psycopg.Connection[Any], pmc_id: UUID, transfer_id: str) ->
             (
                 "Returned",
                 f"This payment came back unpaid on {us(came_back[0].astimezone(UTC).date())}.",
+            )
+        )
+    for amount, on in conn.execute(REFUNDED, (pmc_id, meta["key"])).fetchall():
+        lines.append(
+            (
+                "Refunded",
+                f"{dollars(Decimal(amount))} on {us(on.astimezone(UTC).date())}, back the way it"
+                " was paid.",
             )
         )
     found = company.profile(conn, pmc_id)

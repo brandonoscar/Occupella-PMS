@@ -136,6 +136,11 @@ TABLES = {
     # trust_repay_company_advance.
     "trust_company_advances": {"SELECT"},
     "trust_company_advance_repayments": {"SELECT"},
+    # Refunds of payments online (migration 20261116000100): staff's request, or one the partner
+    # reports, and what the partner said became of it, each an insert; the money moves only
+    # through trust_post_transfers and trust_reverse_payment.
+    "trust_refunds": {"SELECT", "INSERT"},
+    "trust_refund_outcomes": {"SELECT", "INSERT"},
     # QuickBooks names (migration 0102): staff name a ledger account for QuickBooks; the latest
     # row holds, so a change is an insert. The ids order the rows.
     "trust_quickbooks_accounts": {"SELECT", "INSERT"},
@@ -655,6 +660,10 @@ FUNCTIONS = {
     "trust_repay_company_advance(uuid,text,numeric,text,timestamptz)": {"trust_app"},
     "trust_check_company_advance()": set(),
     "trust_refuse_matching_an_advance()": set(),
+    # Refunds (migration 20261116000100): a refund's check (never more than was paid, a signer
+    # of the account), and the company's cover of what a refund or a part return leaves short.
+    "trust_check_refund()": set(),
+    "trust_cover_take_back(uuid,text,text,text[],numeric[],text,timestamptz)": {"trust_app"},
     "trust_check_owner_held_outcome()": set(),
     # A company's time zone and its day (migration 20261104000900): read from its profile, which
     # the AI role never reads.
@@ -1042,6 +1051,10 @@ SECURITY_DEFINER = {
     # 20261115000100): each posts and writes a record only it writes.
     "trust_cover_returned_payment(uuid,text,text,timestamptz)",
     "trust_repay_company_advance(uuid,text,numeric,text,timestamptz)",
+    # The company's cover of what a refund or a part return leaves an owner short (migration
+    # 20261116000100), and a refund's check, which reads the signers no app role reads.
+    "trust_cover_take_back(uuid,text,text,text[],numeric[],text,timestamptz)",
+    "trust_check_refund()",
     # Reads the chart of accounts for the AI role through the app's helpers (codes, names today,
     # archivals, payees), returning only the chart (migration 20261106000230).
     "trust_report_chart_of_accounts(uuid)",

@@ -593,15 +593,70 @@ def from_company(
     )
 
 
+def returned_part(conn: psycopg.Connection[Any], events: str, payment_id: UUID) -> Decimal | None:
+    """What came back of a payment when it was part of it (a dispute for part of it, P-167);
+    None when all of it did, or nothing."""
+    found = conn.execute(
+        f"SELECT returned_amount FROM {events} WHERE payment_id = %s AND kind = 'returned'",  # noqa: S608
+        (payment_id,),
+    ).fetchone()
+    return None if found is None or found[0] is None else Decimal(found[0])
+
+
+def whole_bounce(conn: psycopg.Connection[Any], row: Row) -> bool:
+    """Whether the payment's return is a bounce of all of it: all of it came back, and nothing of
+    it was given back before (a refund)."""
+    return returned_part(
+        conn, "trust_online_payment_events", row.id
+    ) is None and not rent.given_back(conn, row.pmc_id, payment_key(row.id))
+
+
+def return_part(
+    conn: psycopg.Connection[Any], row: Row, day: date, cover: UUID | None = None
+) -> None:
+    """A return of part of a payment, or of all that is left of it after a refund: only that
+    much comes off the lease (rent.take_back, the prepaid rent it held first), with the
+    property's NSF fee; the rest stays in the books. `cover` has the company cover what an
+    owner's account is short of it (M-060)."""
+    first = conn.execute(POSTED, (row.pmc_id, payment_key(row.id))).fetchone()
+    assert first is not None
+    part = returned_part(conn, "trust_online_payment_events", row.id)
+    wanted = row.amount if part is None else min(part, row.amount)
+    left = row.amount - rent.given_back(conn, row.pmc_id, payment_key(row.id))
+    rent.take_back(
+        conn,
+        row.pmc_id,
+        payment_key(row.id),
+        min(wanted, left),
+        open_day(conn, row, day),
+        bounce_key(row.id),
+        "bounced payment",
+        "Returned payment",
+        cover=None if cover is None else rent.cover_key(cover),
+    )
+    conn.execute("SELECT trust_charge_nsf_fee(%s, %s)", (row.pmc_id, bounce_key(row.id)))
+
+
+def returned_fee(conn: psycopg.Connection[Any], row: Row) -> Decimal:
+    """What of the tenant's processing fee came back with a return: all of it, or of a part
+    returned what the part is beyond the payment itself."""
+    part = returned_part(conn, "trust_online_payment_events", row.id)
+    return row.tenant_fee if part is None else min(max(part - row.amount, ZERO), row.tenant_fee)
+
+
 def record_return(conn: psycopg.Connection[Any], row: Row, day: date) -> bool:
-    """A paid payment that came back, undone as a bounce (with the property's NSF fee). False
-    while the books refuse it: an owner's account short of what came back."""
+    """A paid payment that came back, undone as a bounce (with the property's NSF fee), or only
+    its part that came back. False while the books refuse it: an owner's account short of what
+    came back."""
     if posted(conn, row.pmc_id, bounce_key(row.id)):
         return True
     if not posted(conn, row.pmc_id, payment_key(row.id)):
         return False
 
     def step() -> None:
+        if not whole_bounce(conn, row):
+            return_part(conn, row, day)
+            return
         first = conn.execute(POSTED, (row.pmc_id, payment_key(row.id))).fetchone()
         assert first is not None
         rent.bounce(conn, row.pmc_id, first[0], open_day(conn, row, day))
@@ -637,7 +692,10 @@ def cover_return(
     day = open_day(conn, row, day_of(conn, row.pmc_id, events["returned"][0]))
     try:
         with conn.transaction():
-            rent.bounce(conn, row.pmc_id, first[0], day, cover=request_id)
+            if whole_bounce(conn, row):
+                rent.bounce(conn, row.pmc_id, first[0], day, cover=request_id)
+            else:
+                return_part(conn, row, day, cover=request_id)
     except psycopg.errors.CheckViolation as refused:
         raise HTTPException(409, refusal(refused)) from None
 
@@ -666,13 +724,16 @@ def settle(conn: psycopg.Connection[Any], row: Row, on: date | None = None) -> N
                 conn,
                 row,
                 tenant_fee_back_key(row.id),
-                row.tenant_fee,
+                returned_fee(conn, row),
                 on or returned_on,
                 "Processing fee that came back",
             )
     from pms.api import disputes  # a card dispute through Connect, after its return (ADR 0014)
 
     disputes.settle_tenant(conn, row, on)
+    from pms.api import refunds  # a refund staff asked for, or one made at the partner
+
+    refunds.settle_tenant(conn, row, on)
 
 
 # A return reported before its payment's paid report: refused for now (409), so the partner sends
@@ -727,9 +788,17 @@ def apply(conn: psycopg.Connection[Any], event: payments.Event, partner: str) ->
         with conn.transaction():
             conn.execute(
                 "INSERT INTO trust_online_payment_events (pmc_id, payment_id, kind, partner_event,"
-                " partner_fee, happened_at) VALUES (%s, %s, %s, %s, %s, %s)"
+                " partner_fee, happened_at, returned_amount) VALUES (%s, %s, %s, %s, %s, %s, %s)"
                 " ON CONFLICT (payment_id, kind) DO NOTHING",
-                (row.pmc_id, row.id, event.kind, event.event_id, event.fee, event.happened_at),
+                (
+                    row.pmc_id,
+                    row.id,
+                    event.kind,
+                    event.event_id,
+                    event.fee,
+                    event.happened_at,
+                    event.amount if event.kind == "returned" else None,
+                ),
             )
     except psycopg.errors.CheckViolation:
         refuse_too_soon(conn, "trust_online_payment_events", row.id, event.kind)
@@ -773,7 +842,7 @@ async def raw_body(request: Request) -> bytes:
     return await request.body()
 
 
-Item = payments.Event | payments.Saved | payments.Dispute
+Item = payments.Event | payments.Saved | payments.Dispute | payments.Refund
 
 
 def items_of(partner: payments.Partner, body: bytes, headers: Any) -> list[Item]:
@@ -900,13 +969,15 @@ def receive_all(
 ) -> Received:
     """Records each thing a partner's report says, in order: a dispute's report after the return
     it opens on (src/pms/api/disputes.py), and with `pmc_id` only about that company's own."""
-    from pms.api import disputes  # it reads this module
+    from pms.api import disputes, refunds  # they read this module
 
     recorded = False
     for item in items:
         if isinstance(item, payments.Dispute):
             if pmc_id is None or company_of(conn, item) == pmc_id:
                 recorded = disputes.record(conn, item, partner.name) or recorded
+        elif isinstance(item, payments.Refund):
+            recorded = refunds.record(conn, item, partner.name, pmc_id) or recorded
         else:
             recorded = receive(conn, partner, item, pmc_id).recorded or recorded
     return Received(recorded=recorded)
@@ -1080,9 +1151,21 @@ class Waiting(BaseModel):
     # NO_WORD_DAYS (P-013): staff look it up there; its report, when it comes, brings it in.
     # Through Connect (src/pms/api/disputes.py): a card dispute's fee the company's fee account
     # can't cover yet, or a dispute won whose payment the books refuse for now.
+    # A refund that succeeded (src/pms/api/refunds.py): not in the books yet (an owner short),
+    # or the tenant's fee of it the company's fee account can't give back yet.
     what: Literal[
-        "payment", "return", "partner fee", "fee refund", "no word", "dispute fee", "dispute won"
+        "payment",
+        "return",
+        "partner fee",
+        "fee refund",
+        "no word",
+        "dispute fee",
+        "dispute won",
+        "refund",
+        "refund fee",
     ]
+    # The refund waiting, for what "refund" and "refund fee".
+    refund_id: UUID | None = None
     # The day a payment with no word was started (the company's day).
     started_on: date | None = None
     # What the company covers for it, if anything.
@@ -1128,7 +1211,7 @@ def waiting(conn: psycopg.Connection[Any], pmc_id: UUID) -> list[Waiting]:
                 and posted(conn, pmc_id, tenant_fee_key(row.id))
                 and not posted(conn, pmc_id, tenant_fee_back_key(row.id))
             ):
-                items.append(("fee refund", row.tenant_fee))
+                items.append(("fee refund", returned_fee(conn, row)))
         if not items:
             continue
         paid_on = day_of(conn, pmc_id, paid_at)
@@ -1161,6 +1244,9 @@ def waiting(conn: psycopg.Connection[Any], pmc_id: UUID) -> list[Waiting]:
     from pms.api import disputes  # card disputes through Connect (ADR 0014)
 
     found += disputes.waiting(conn, pmc_id)
+    from pms.api import refunds  # refunds of payments online (migration 20261116000100)
+
+    found += refunds.waiting(conn, pmc_id)
     for bank in {item.bank_account_id for item in found}:
         here = [item for item in found if item.bank_account_id == bank]
         owed = sum((Decimal(i.company_owes) for i in here if i.company_owes is not None), ZERO)
@@ -1261,7 +1347,12 @@ def record(session: Staff, conn: Conn, payment_id: UUID, body: Record) -> None:
             raise HTTPException(409, refusal(error)) from None
     if body.cover_shortfall:
         assert body.request_id is not None  # the model checks it
-        cover_return(conn, row, events, body.request_id)
+        from pms.api import refunds  # a refund that waits for an owner's money
+
+        if "returned" in events or refunds.waiting_refund(conn, row.id) is None:
+            cover_return(conn, row, events, body.request_id)
+        else:
+            refunds.cover(conn, row, body.request_id)
     settle(conn, row, on=rent.today(conn, session.pmc_id))
 
 

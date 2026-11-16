@@ -119,6 +119,7 @@ from pms.api import (
     receipts,
     reconcile,
     recurring_work_orders,
+    refunds,
     renewals,
     rent,
     rentals,
@@ -1032,6 +1033,7 @@ def create_app(settings: Settings) -> FastAPI:
     # Before online_payments, whose paths it shares a prefix with.
     app.include_router(payment_keys.router)
     app.include_router(connect_api.router)
+    app.include_router(refunds.router)
     app.include_router(online_payments.router)
     app.include_router(owner_payments.router)
     app.include_router(owner_portal.router)
