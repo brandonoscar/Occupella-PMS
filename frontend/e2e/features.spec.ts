@@ -6058,6 +6058,18 @@ test("staff record an owner's ACH draw the bank returned, void and reissue a che
   await page.getByRole("alertdialog").getByRole("button", { name: "Put it back" }).click();
   await expect(page.getByRole("main")).toContainText("$120.00 came back into trust: Invalid account number.");
   await expect(billPaid).toContainText("Returned");
+
+  // PLB-R2's check 5900 was torn: voided and reissued under the account's next number.
+  const billCheck = page.getByRole("table", { name: "Bill payments" })
+    .getByRole("row", { name: `Demo Plumbing Co, Bill PLB-R2, ${us(today())}` });
+  await billCheck.getByRole("button", { name: "Actions for Demo Plumbing Co, Bill PLB-R2" }).click();
+  await page.getByRole("menuitem", { name: "Void check 5900" }).click();
+  voiding = page.getByRole("dialog", { name: "Void check" });
+  await voiding.getByLabel("Why").fill("Torn");
+  await voiding.getByRole("button", { name: "Void and reissue" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Void and reissue" }).click();
+  await expect(page.getByRole("main")).toContainText("Voided check 5900: reissued as check 6003.");
+  await expect(billCheck).toContainText("Check 6003");
   await page.reload();
   await expect(page.getByLabel("Pay Demo Plumbing Co PLB-R1")).toBeVisible();
 });

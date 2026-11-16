@@ -622,7 +622,8 @@ def payouts_to_come_back(app: psycopg.Connection[Any], pmc_id: str) -> None:
     """The payout-returns feature's PMC (docs/edge-cases.md P-115, P-116, P-121), as of today:
     Demo Owner A was paid $400.00 for Birch Flats by ACH; Demo Owner B $200.00 for Aspen Row by
     check 6001 from a run whose checks the PMS printed; and Demo Plumbing Co's bill PLB-R1 of
-    $120.00 for Cedar House was paid by ACH. Each owner sent the money in first."""
+    $120.00 for Cedar House was paid by ACH and PLB-R2 of $80.00 by check 5900, a number from before
+    the account's checks were printed. Each owner sent the money in first."""
     today = datetime.now(UTC)
 
     def account(owner: str, place: str) -> str:
@@ -683,29 +684,33 @@ def payouts_to_come_back(app: psycopg.Connection[Any], pmc_id: str) -> None:
     )
     cedar = account("Demo Owner A", "Cedar House")
     app.execute(
-        "SELECT trust_record_owner_contribution(%s, %s, 'seed-in-bill', 120.00, %s,"
-        " 'For the bill')",
+        "SELECT trust_record_owner_contribution(%s, %s, 'seed-in-bill', 200.00, %s,"
+        " 'For the bills')",
         (pmc_id, cedar, today),
     )
     vendor = app.execute(
         "SELECT id FROM trust_vendors WHERE pmc_id = %s AND display_name = 'Demo Plumbing Co'",
         (pmc_id,),
     ).fetchone()[0]
-    bill = app.execute(
-        "INSERT INTO trust_bills (pmc_id, vendor_id, ledger_account_id, reference, bill_date,"
-        " due_on, amount, memo) VALUES (%s, %s, %s, 'PLB-R1', %s, %s, 120.00, 'Drain')"
-        " RETURNING id",
-        (pmc_id, vendor, cedar, today.date(), today.date()),
-    ).fetchone()[0]
-    app.execute(
-        "INSERT INTO trust_bill_approvals (pmc_id, bill_id, approved_on, approved_by)"
-        " VALUES (%s, %s, %s, 'Demo Owner A')",
-        (pmc_id, bill, today.date()),
-    )
-    paid = app.execute(
-        "SELECT trust_pay_bill_part(%s, %s, 120.00, 'seed-pay-bill', %s)", (pmc_id, bill, today)
-    ).fetchone()[0]
-    way(paid, "EFT")
+    for reference, amount, method, number in (
+        ("PLB-R1", "120.00", "EFT", None),
+        ("PLB-R2", "80.00", "check", "5900"),
+    ):
+        bill = app.execute(
+            "INSERT INTO trust_bills (pmc_id, vendor_id, ledger_account_id, reference, bill_date,"
+            " due_on, amount, memo) VALUES (%s, %s, %s, %s, %s, %s, %s, 'Drain') RETURNING id",
+            (pmc_id, vendor, cedar, reference, today.date(), today.date(), amount),
+        ).fetchone()[0]
+        app.execute(
+            "INSERT INTO trust_bill_approvals (pmc_id, bill_id, approved_on, approved_by)"
+            " VALUES (%s, %s, %s, 'Demo Owner A')",
+            (pmc_id, bill, today.date()),
+        )
+        paid = app.execute(
+            "SELECT trust_pay_bill_part(%s, %s, %s, %s, %s)",
+            (pmc_id, bill, amount, f"seed-pay-{reference}", today),
+        ).fetchone()[0]
+        way(paid, method, number)
 
 
 def rent_past_due(app: psycopg.Connection[Any], pmc_id: str) -> None:
