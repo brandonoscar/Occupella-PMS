@@ -41,8 +41,17 @@ is made and taken: docs/release.md. Installing for the first time: docs/install.
   facilities staff. Admins see on the Dashboard, and are emailed, when backups stop (H-031) and when
   a proxy the server doesn't trust sends forwarded addresses (H-067). Migrations
   `20261116000500`, `20261116000510`.
-- **CI.** The pull request's property tests run in three shards instead of two, each held to the
-  same share of the 35-minute cap.
+- **One Stripe account per trust bank account.** Each operating trust bank account connects its
+  own Stripe account from its page, and every online payment, autopay and refund goes only through
+  the Stripe account of its own trust bank account (P-034). With several operating accounts, a
+  company's own Stripe keys take only the payments of the account an admin picks. Online payments
+  stop for a trust account while Stripe pays out to another bank, or while that isn't known; the
+  bank page, Company setup and the admins' Dashboard say so (P-169). Migration `20261116000600`.
+  **Upgrade:** a company's connected Stripe account is attached to its oldest operating trust
+  account, and takes no online payments until staff record that account's last four digits and
+  Stripe, or an admin, confirms it pays out there.
+- **CI.** The pull request's property tests run in three shards instead of two, and the nightly
+  property tests in five instead of four, each held to the same share of its time limit.
 - **Money: a bounce after the owner's money has gone out** (docs/edge-cases.md M-060, #232).
   Staff can have the company cover the owner's shortfall from its own money as the bounce is
   recorded, exactly the shortfall and once per returned payment; the owner's page and portal show

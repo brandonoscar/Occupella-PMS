@@ -28,12 +28,12 @@ answer in the portal for everything that can fail.
 | [Money and the ledger](#money-and-the-ledger) | 157 | 127 | 8 | 22 | 0 |
 | [Dates, time zones and calendars](#dates-time-zones-and-calendars) | 164 | 102 | 15 | 47 | 1 |
 | [Concurrency and retries](#concurrency-and-retries) | 144 | 77 | 30 | 37 | 0 |
-| [Partners and outside services down, slow or wrong](#partners-and-outside-services-down-slow-or-wrong) | 180 | 100 | 12 | 68 | 3 |
+| [Partners and outside services down, slow or wrong](#partners-and-outside-services-down-slow-or-wrong) | 180 | 102 | 12 | 66 | 1 |
 | [Bad files and imports](#bad-files-and-imports) | 154 | 74 | 17 | 63 | 0 |
 | [People doing the unexpected, permissions and security](#people-doing-the-unexpected-permissions-and-security) | 170 | 110 | 11 | 49 | 0 |
 | [Hosting, operations and the portal's failure states](#hosting-operations-and-the-portals-failure-states) | 176 | 86 | 14 | 76 | 0 |
 | [The AI link: drafts, events, webhooks and the MCP server](#the-ai-link-drafts-events-webhooks-and-the-mcp-server) | 57 | 40 | 10 | 7 | 0 |
-| **All** | **1202** | **716** | **117** | **369** | **4** |
+| **All** | **1202** | **718** | **117** | **367** | **2** |
 
 ## Open, high risk: the work list
 
@@ -54,9 +54,7 @@ None.
 
 **Partners and outside services down, slow or wrong**
 
-- P-034: A company with two operating trust bank accounts and one Stripe payout account
 - P-168: Stripe's fee on a failed ACH payment ($4.00 per its pricing, NOT VERIFIED), through Connect or a company's own keys
-- P-169: A company's Stripe account pays out to a bank account other than its operating trust account (set in Stripe's onboarding)
 
 **Bad files and imports**
 
