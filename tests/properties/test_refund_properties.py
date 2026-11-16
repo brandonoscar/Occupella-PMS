@@ -35,7 +35,7 @@ from helpers import (
     make_pmc,
     open_lease,
 )
-from hypothesis import event
+from hypothesis import event, settings
 from hypothesis import strategies as st
 from hypothesis.stateful import (
     RuleBasedStateMachine,
@@ -260,9 +260,17 @@ class RefundMachine(RuleBasedStateMachine):
 
     @invariant()
     def no_refund_gives_back_more_than_came_in(self):
-        for payment, amount in self.payments:
-            given = rent.given_back(self.conn, self.pmc.pmc_id, f"payment/{payment}")
-            assert ZERO <= given <= amount
+        # What postings gave back of each payment to the cash, as rent.given_back reads it.
+        rows = self.conn.execute(
+            "SELECT p.amount, coalesce((SELECT sum(t.amount) FROM pgledger_transfers AS t"
+            "  JOIN trust_ledger_accounts AS c"
+            "    ON c.ledger_account_id = t.to_account_id AND c.kind = 'bank_cash'"
+            "  WHERE t.metadata ->> 'payment_key' = 'payment/' || p.id::text), 0)"
+            " FROM trust_online_payments AS p WHERE p.pmc_id = %s",
+            (self.pmc.pmc_id,),
+        ).fetchall()
+        assert all(ZERO <= given <= amount for amount, given in rows)
+        assert sum((given for _, given in rows), ZERO) == self.given
 
     @invariant()
     def each_cover_was_exactly_its_refunds_shortfall(self):
@@ -288,4 +296,8 @@ class RefundMachine(RuleBasedStateMachine):
 
 
 def test_a_refund_gives_back_what_the_books_hold_of_its_payment_and_never_more(conn):
-    run_state_machine_as_test(lambda: RefundMachine(conn))
+    # Twenty steps an example, the profile's examples: a refund needs a payment or two before it,
+    # and more steps add little but time (ci/property-times.toml).
+    run_state_machine_as_test(
+        lambda: RefundMachine(conn), settings=settings(stateful_step_count=20)
+    )

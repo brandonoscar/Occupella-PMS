@@ -39,8 +39,9 @@ jobs:
     runs-on: ubuntu-24.04
     # The tests run in two halves side by side, dealt by their measured times: in one run they
     # had grown from 19m26s (PR #121) to 28 to 31 minutes and hit this cap on PR #168. A cap to
-    # stop a hung run, not a budget.
-    timeout-minutes: 35
+    # stop a hung run, not a budget; 40 since the refunds' property (migration 20261116000100)
+    # took each half past three quarters of 35 (tests/tools/test_property_times.py).
+    timeout-minutes: 40
     services:
       postgres:
         image: mirror.gcr.io/library/postgres:16
