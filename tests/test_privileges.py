@@ -404,6 +404,12 @@ TABLES = {
     "trust_connected_payments": {"SELECT", "INSERT"},
     "trust_card_fee_settings": {"SELECT", "INSERT"},
     "trust_connect_disputes": {"SELECT", "INSERT"},
+    # One Stripe account per trust bank account (migration 20261116000600, P-034, P-169): a trust
+    # account's own last four, where a connected account pays out, and the trust account a
+    # company's own keys pay out to, each an insert; the AI role reads none of them.
+    "trust_bank_last_fours": {"SELECT", "INSERT"},
+    "trust_connected_payout_banks": {"SELECT", "INSERT"},
+    "trust_payment_key_banks": {"SELECT", "INSERT"},
     # Owner draws and payout files (migration 0153): the draw day, how each owner is paid, payees'
     # bank accounts, what each bank asks in an ACH file, runs of payouts and their files' downloads,
     # each an insert by staff; the draws prepared on the draw day are written only by
@@ -566,6 +572,12 @@ AI_NEVER_READS = {
     "trust_connected_accounts",
     "trust_connected_account_states",
     "trust_connected_payments",
+    # A trust account's own number's last four, where a connected account pays out, and which
+    # trust account a company's keys pay out to (migration 20261116000600): bank account details,
+    # as payees' bank accounts are, and what a charge on the company's account names.
+    "trust_bank_last_fours",
+    "trust_connected_payout_banks",
+    "trust_payment_key_banks",
     "trust_announcements",
     "trust_announcement_removals",
     # The company's mailing address, with the fee terms new properties start with (ADR 0006).
@@ -843,6 +855,13 @@ FUNCTIONS = {
     "trust_check_connected_account_state()": set(),  # a trigger's: no one calls it
     "trust_check_connected_payment()": set(),  # a trigger's: no one calls it
     "trust_check_connect_dispute()": set(),  # a trigger's: no one calls it
+    "trust_check_connected_payout_bank()": set(),  # a trigger's: no one calls it
+    "trust_check_payment_key_bank()": set(),  # a trigger's: no one calls it
+    # Where a connected account pays out, against the trust account's own last four: the app
+    # asks before a payment starts (migration 20261116000600); the AI role reads neither table.
+    "trust_bank_last_four(uuid)": {"trust_app"},
+    "trust_connected_payout_last4(uuid,text)": {"trust_app"},
+    "trust_connected_payout_ok(uuid,text,uuid)": {"trust_app"},
     "trust_refuse_cancelled_request_order()": set(),  # a trigger's: no one calls it
     "trust_check_autopay()": set(),  # a trigger's: no one calls it
     "trust_check_autopay_run()": set(),  # a trigger's: no one calls it

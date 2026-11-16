@@ -215,6 +215,7 @@ def test_a_quiet_day_shows_nothing(client, conn, staff, pmc):
         "backup_stale": None,
         "untrusted_proxies": [],
         "staff_invites_waiting": [],
+        "payout_banks": [],
     }
 
 

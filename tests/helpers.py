@@ -1513,3 +1513,36 @@ def events_seen(connection, pmc_id, wait=60.0) -> None:
     ).fetchone() != (0,):
         assert time.monotonic() < deadline, "a transaction on the server held the events back"
         time.sleep(0.05)
+
+
+def connect_bank(
+    connection, pmc_id, bank_id, account, last4="4321", payout="same", charges=True
+) -> str:
+    """A Stripe account connected (by the PMC's admin) for a trust bank account at the fake
+    platform, Stripe saying it takes charges, the trust account's own last four on file and
+    Stripe saying it pays out to it (`payout`: "same", another last four, or None for Stripe
+    showing nothing); the account. Migration 20261116000600, docs/edge-cases.md P-034, P-169."""
+    with acting_as(connection, admin_of(connection, pmc_id)):
+        connection.execute(
+            "INSERT INTO trust_connected_accounts (pmc_id, account_id, partner, livemode,"
+            " bank_account_id) VALUES (%s, %s, 'fake_connect', false, %s)",
+            (pmc_id, account, bank_id),
+        )
+        if last4 is not None:
+            connection.execute(
+                "INSERT INTO trust_bank_last_fours (pmc_id, bank_account_id, last4)"
+                " VALUES (%s, %s, %s)",
+                (pmc_id, bank_id, last4),
+            )
+    connection.execute(
+        "INSERT INTO trust_connected_account_states (pmc_id, account_id, charges_enabled,"
+        " payouts_enabled, details_submitted, reported_at) VALUES (%s, %s, %s, %s, true, now())",
+        (pmc_id, account, charges, charges),
+    )
+    if payout is not None:
+        connection.execute(
+            "INSERT INTO trust_connected_payout_banks (pmc_id, account_id, source, last4,"
+            " reported_at) VALUES (%s, %s, 'stripe', %s, now())",
+            (pmc_id, account, last4 if payout == "same" else payout),
+        )
+    return account

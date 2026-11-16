@@ -28,7 +28,16 @@ from types import SimpleNamespace
 
 import psycopg
 from fastapi import HTTPException
-from helpers import acting_as, add_unit, bank_sums, charge, make_pmc, open_lease, post, staff_named
+from helpers import (
+    add_unit,
+    bank_sums,
+    charge,
+    connect_bank,
+    make_pmc,
+    open_lease,
+    post,
+    staff_named,
+)
 from hypothesis import event, given
 from hypothesis import strategies as st
 from hypothesis.stateful import (
@@ -129,13 +138,10 @@ class ConnectMachine(RuleBasedStateMachine):
         self.pmc = pmc
         admin = staff_named(conn, pmc.pmc_id, "Admin 1", roles=("admin",))
         self.session = SimpleNamespace(pmc_id=pmc.pmc_id, person_id=admin)
-        self.account = f"fake_acct_{uuid.uuid4().hex[:16]}"
-        with acting_as(conn, admin):
-            conn.execute(
-                "INSERT INTO trust_connected_accounts (pmc_id, account_id, partner, livemode)"
-                " VALUES (%s, %s, 'fake_connect', false)",
-                (pmc.pmc_id, self.account),
-            )
+        # Connected for the operating trust account, Stripe paying out to it (P-034, P-169).
+        self.account = connect_bank(
+            conn, pmc.pmc_id, pmc.operating_bank_id, f"fake_acct_{uuid.uuid4().hex[:16]}"
+        )
         self.partner = connect.FakeConnected(self.account, conn)
         unit = add_unit(conn, pmc.pmc_id, pmc.owners[0].property_id)
         self.tenant = conn.execute(
