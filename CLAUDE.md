@@ -605,7 +605,7 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   `trust_post_journal_entry`, `trust_decline_journal_entry`, `trust_apply_assistance_payment`,
   `trust_bill_back_utility`, `trust_refund_unapplied_cash`, `trust_contribute_unapplied_cash`,
   `trust_cover_returned_payment`, `trust_cover_take_back`, `trust_give_back_company_fees`,
-  `trust_repay_company_advance` and `trust_close_year`, which run as the table owner (`trust_charge_rent_due`, `trust_enter_recurring_bills` and
+  `trust_repay_company_advance`, `trust_return_payout`, `trust_void_check` and `trust_close_year`, which run as the table owner (`trust_charge_rent_due`, `trust_enter_recurring_bills` and
   `trust_run_rent` run with the app's own grants). It can't call pgledger's posting functions: every posting it makes goes through
   `trust_post_transfers`, which takes an idempotency key, unique per PMC, so it is safe to
   retry: the same key returns the original transfers, and a different posting under it is
@@ -734,6 +734,20 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   (`trust_payout_file_downloads`), and an ACH file taken already comes again only when asked
   again (`?again=true`; the page's Download again asks first: a bank pays a file uploaded twice). The PMS moves no money: the company's bank does. All
   append-only; the AI role reads no bank account, ACH detail or download.
+- Payouts that come back (migration 20261116000400, P-115, P-116, P-121, `pages/PayoutsSent.tsx`):
+  the owner's Financials (Draws), Pay owners, Pay bills and a bill's Payments list each payout
+  (`GET /api/payouts/sent`) with its ⋯ menu. An ACH payout the bank returned
+  (`trust_return_payout`, `/api/payouts/draws|bill-payments/<transfer>/returned`) comes back from the
+  cash to where it left, dated that day, with why, once per payout (`trust_payout_returns`): a
+  draw into the owner's account, whose Payouts card and Pay owners then flag them until their bank
+  account or way of being paid is recorded again (an ACH draw to them takes `bank_checked`); a bill
+  payment into the vendor's account, the bill owed again by it (`trust_bill_paid` leaves out a
+  payment that came back: the bill's status, Pay bills, the unpaid bills, vendor directory and 1099
+  reports). Void check (`trust_void_check`, `.../void-check`) voids every payout on that check
+  (`trust_check_voids`): reissued, each takes `trust_next_check_number` (never a number used
+  before) and no money moves, its run's check printing again under it (`?number=`); not reissued,
+  its money comes back as a return's does. Both take disburse and the account's signers, and a
+  payout's number today is `trust_payout_check_number`. Append-only; the AI role reads both tables.
 - Receive payment and the lease money rules (migration 0154, `docs/adr/0010-design-pass.md` phase
   1c): one panel (`pages/ReceivePayment.tsx`) from the rent roll, a lease's page and a housing
   authority's page takes a tenant's payment or an authority's check split across its leases (it
@@ -1282,7 +1296,13 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   total; a line or a transfer is in at most one match not undone (`trust_unmatch_bank_lines`),
   and neither changes a period already approved. `trust_report_bank_reconciliation` shows a
   day's end; `trust_prepare_bank_reconciliation` prepares a period only when no line up to it is
-  missing from the books. All append-only. The three-way reconciliation report adds what had
+  missing from the books. All append-only. Since migration 20261116000410 (P-130) Import statement
+  asks first, saying what the file brings in (`POST /api/reconcile/statements/preview`), and staff
+  remove the latest statement, imported by mistake, from its row's menu with why
+  (`trust_bank_statement_removals`, `/api/reconcile/statements/<id>/remove`), while none of its
+  lines is matched and no approved reconciliation covers it: the statement trigger, matching, the
+  worksheet, preparing and approving read only the statements kept, and its file may come in
+  again (a file kept once, checked by the trigger). The three-way reconciliation report adds what had
   not cleared by a period's last day to its statement balance and lists it, from that day's
   bank reconciliation (migration 0050); without an imported statement of that day it says so.
   Bank deposits (migration 0078, `src/pms/api/bank_deposits.py`, the account's Deposits tab):
