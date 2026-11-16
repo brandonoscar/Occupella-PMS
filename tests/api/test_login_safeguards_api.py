@@ -380,8 +380,13 @@ def test_without_email_a_staff_member_who_signs_in_isnt_invited_again(
     refused = reinvite(client, broker)
     assert refused.status_code == 409
     assert "python -m pms.admin invite" in refused.json()["detail"]
+    # No request waits (none is made without email), and an id the company doesn't have reads
+    # as not found before the server's missing email is said, as another company's does.
     approve = client.post(f"/api/invites/requests/{uuid.uuid4()}/approve", json={})
-    assert approve.status_code == 409
+    assert (approve.status_code, approve.json()["detail"]) == (
+        404,
+        "no invite waits for approval under that id",
+    )
 
 
 def test_a_new_staff_member_is_invited_by_one_admin_as_before(client, conn, app_conn, pmc, admin):
