@@ -191,12 +191,18 @@ def test_an_admin_keeps_the_companys_keys_sealed_and_only_the_last_four_show(
         "charge.dispute.created",
         "charge.dispute.funds_reinstated",
         "charge.failed",
+        # A refund, asked here or made in Stripe's dashboard (P-028, migration 20261116000100).
+        "charge.refund.updated",
+        "charge.refunded",
         "checkout.session.async_payment_failed",
         "checkout.session.async_payment_succeeded",
         "checkout.session.completed",
         "checkout.session.expired",
         "payment_intent.payment_failed",
         "payment_intent.succeeded",
+        "refund.created",
+        "refund.failed",
+        "refund.updated",
         "setup_intent.succeeded",
     ]
 

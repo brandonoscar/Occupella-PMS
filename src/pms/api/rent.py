@@ -1323,6 +1323,20 @@ def refundable(conn: psycopg.Connection[Any], payment_id: UUID) -> Refundable | 
     return refunds.refundable(conn, payment_id)
 
 
+def owners_short(conn: psycopg.Connection[Any], takes: dict[str, Decimal]) -> Decimal:
+    """What the owners' accounts among `takes` (a plan's) would be short together of it."""
+    held = balances(conn, list(takes))
+    owners = {
+        a
+        for (a,) in conn.execute(
+            "SELECT ledger_account_id FROM trust_ledger_accounts"
+            " WHERE ledger_account_id = ANY(%s) AND kind = 'owner_property'",
+            (list(takes),),
+        ).fetchall()
+    }
+    return sum((max(n - held.get(a, ZERO), ZERO) for a, n in takes.items() if a in owners), ZERO)
+
+
 def reverse(
     conn: psycopg.Connection[Any],
     pmc_id: UUID,

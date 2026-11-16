@@ -255,11 +255,10 @@ def fee_part(conn: psycopg.Connection[Any], payment: Payment, refund: Refund) ->
 def settle_tenant(conn: psycopg.Connection[Any], row: op.Row, on: date | None = None) -> None:
     """Each refund of a tenant's payment that succeeded and isn't in the books yet, as far as the
     books take it now (online_payments.settle calls it last): what it gives back, then the
-    tenant's fee part. Safe to run again: each posting has its own key."""
+    tenant's fee part, once the payment itself is (its settle asks that first). Safe to run
+    again: each posting has its own key."""
     payment = payment_of(conn, row.id)
     assert payment is not None
-    if not in_books(conn, payment):
-        return
     for refund in refunds_of(conn, row.id):
         if refund.outcome != "succeeded" or refund.outcome_at is None:
             continue
@@ -302,11 +301,9 @@ def settle_owner(
     conn: psycopg.Connection[Any], row: owner_payments.Row, on: date | None = None
 ) -> None:
     """Each refund of an owner's payment that succeeded and isn't in the books yet (their
-    payment's settle calls it last)."""
+    payment's settle calls it last, once the payment is their contribution)."""
     payment = payment_of(conn, row.id)
     assert payment is not None
-    if not in_books(conn, payment):
-        return
     for refund in refunds_of(conn, row.id):
         if refund.outcome == "succeeded" and refund.outcome_at is not None:
             day = op.day_of(conn, row.pmc_id, refund.outcome_at)
@@ -520,7 +517,7 @@ def refuse(conn: psycopg.Connection[Any], payment: Payment, body: NewRefund) -> 
             " prepaid rent was used elsewhere since",
         ) from None
     takes = plan.takes()
-    short = owners_short(conn, takes)
+    short = rent.owners_short(conn, takes)
     if short > 0 and not body.cover_shortfall:
         raise HTTPException(409, rent.short_words(short))
     bank = op.bank_of(conn, payment.tenant, rent.today(conn, payment.pmc_id))  # type: ignore[arg-type]
@@ -678,22 +675,8 @@ def owner_short(conn: psycopg.Connection[Any], payment: Payment, refund: Refund)
         )
     except rent.CannotTakeBack:
         return None
-    short = owners_short(conn, plan.takes())
+    short = rent.owners_short(conn, plan.takes())
     return rent.cents(short) if short > 0 else None
-
-
-def owners_short(conn: psycopg.Connection[Any], takes: dict[str, Decimal]) -> Decimal:
-    """What the owners' accounts among `takes` would be short together of what it takes."""
-    held = rent.balances(conn, list(takes))
-    owners = {
-        a
-        for (a,) in conn.execute(
-            "SELECT ledger_account_id FROM trust_ledger_accounts"
-            " WHERE ledger_account_id = ANY(%s) AND kind = 'owner_property'",
-            (list(takes),),
-        ).fetchall()
-    }
-    return sum((max(n - held.get(a, ZERO), ZERO) for a, n in takes.items() if a in owners), ZERO)
 
 
 def waiting_refund(conn: psycopg.Connection[Any], payment_id: UUID) -> Refund | None:

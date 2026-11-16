@@ -618,16 +618,11 @@ def return_part(
     much comes off the lease (rent.take_back, the prepaid rent it held first), with the
     property's NSF fee; the rest stays in the books. `cover` has the company cover what an
     owner's account is short of it (M-060)."""
-    first = conn.execute(POSTED, (row.pmc_id, payment_key(row.id))).fetchone()
-    assert first is not None
-    part = returned_part(conn, "trust_online_payment_events", row.id)
-    wanted = row.amount if part is None else min(part, row.amount)
-    left = row.amount - rent.given_back(conn, row.pmc_id, payment_key(row.id))
     rent.take_back(
         conn,
         row.pmc_id,
         payment_key(row.id),
-        min(wanted, left),
+        part_back(conn, row),
         open_day(conn, row, day),
         bounce_key(row.id),
         "bounced payment",
@@ -635,6 +630,14 @@ def return_part(
         cover=None if cover is None else rent.cover_key(cover),
     )
     conn.execute("SELECT trust_charge_nsf_fee(%s, %s)", (row.pmc_id, bounce_key(row.id)))
+
+
+def part_back(conn: psycopg.Connection[Any], row: Row) -> Decimal:
+    """What of the payment itself a return gives back: the part that came back, or all of it,
+    never more than the books still hold of it after a refund."""
+    part = returned_part(conn, "trust_online_payment_events", row.id)
+    wanted = row.amount if part is None else min(part, row.amount)
+    return min(wanted, row.amount - rent.given_back(conn, row.pmc_id, payment_key(row.id)))
 
 
 def returned_fee(conn: psycopg.Connection[Any], row: Row) -> Decimal:
@@ -670,7 +673,15 @@ def owner_short(conn: psycopg.Connection[Any], row: Row) -> str | None:
     first = conn.execute(POSTED, (row.pmc_id, payment_key(row.id))).fetchone()
     if first is None:
         return None
-    short = rent.shortfall(conn, row.pmc_id, first[0])
+    if whole_bounce(conn, row):
+        short = rent.shortfall(conn, row.pmc_id, first[0])
+    else:
+        # A part that came back (P-167), or what is left after a refund: what its plan takes.
+        try:
+            plan = rent.plan_take_back(conn, row.pmc_id, payment_key(row.id), part_back(conn, row))
+        except rent.CannotTakeBack:
+            return None
+        short = rent.owners_short(conn, plan.takes())
     return rent.cents(short) if short > 0 else None
 
 
@@ -682,7 +693,7 @@ def cover_return(
     records one with a cover; a refusal of either is a 409 in words, recording nothing. The same
     request id again, once the bounce is in, records nothing new. Only of a payment the partner
     said came back: the caller (record) asks."""
-    first =conn.execute(POSTED, (row.pmc_id, payment_key(row.id))).fetchone()
+    first = conn.execute(POSTED, (row.pmc_id, payment_key(row.id))).fetchone()
     assert first is not None  # the caller recorded the payment first
     if posted(conn, row.pmc_id, bounce_key(row.id)):
         if rent.covered_by(conn, row.pmc_id, request_id) == payment_key(row.id):

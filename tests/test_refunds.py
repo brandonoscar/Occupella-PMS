@@ -8,6 +8,7 @@ How the money comes back (rent.take_back): the payment's prepaid rent first, as 
 prepaid account still holds it, then what it paid of the lease's charges, the most recent first,
 then its prepaid rent used since, its matches reversed back into the prepaid account first."""
 
+import dataclasses
 import uuid
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -31,7 +32,8 @@ from helpers import (
     sign_for,
 )
 
-from pms.api import rent
+from pms import connect, payments
+from pms.api import refunds, rent
 
 DAY = timedelta(days=1)
 TODAY = datetime.now(UTC).date()
@@ -427,3 +429,74 @@ def test_a_cover_without_its_posting_is_refused_at_commit(conn, app_conn, drawn)
         app_conn.transaction(),
     ):
         cover(app_conn, drawn, f"refund/{refund}", [drawn.owner], [120])
+
+
+# --- the partner's side ----------------------------------------------------------------------
+
+
+def stripe_with(monkeypatch, answers):
+    monkeypatch.setattr(
+        payments.StripePartner,
+        "_call",
+        lambda self, method, path, form, key="": answers[(method, path)],
+    )
+    return payments.StripePartner("sk_test_not_real", "whsec_test_not_a_real_secret")
+
+
+def test_stripe_refunds_a_payments_intent_and_reads_what_it_says(monkeypatch):
+    payment, refund = uuid.uuid4(), uuid.uuid4()
+    answers = {
+        ("GET", "/checkout/sessions/cs_test_a"): {"payment_intent": {"id": "pi_a"}},
+        ("GET", "/checkout/sessions/cs_test_b"): {"payment_intent": None},
+        ("POST", "/refunds"): {
+            "id": "re_a",
+            "amount": 1234,
+            "status": "requires_action",
+            "metadata": {"refund_id": "not an id"},
+        },
+        ("GET", "/refunds/re_a"): {"id": "re_a", "amount": 1234, "status": "canceled"},
+    }
+    stripe = stripe_with(monkeypatch, answers)
+    assert stripe.intent_of("pi_b") == "pi_b"
+    assert stripe.intent_of("cs_test_a") == "pi_a"
+    with pytest.raises(payments.PartnerFailed, match="no payment to refund"):
+        stripe.intent_of("cs_test_b")
+    with pytest.raises(payments.PartnerFailed, match="isn't one of Stripe's"):
+        stripe.intent_of("fake_123")
+    said = stripe.refund(payment, "cs_test_a", Decimal("12.34"), refund, "refund-1")
+    # A status the books don't read yet waits; a refund id that isn't one is none.
+    assert (said.ref, said.amount, said.status, said.refund_id) == (
+        "re_a",
+        Decimal("12.34"),
+        "pending",
+        None,
+    )
+    now = datetime.now(UTC)
+    assert stripe.refund_status(payment, "re_a", now).status == "failed"
+    assert stripe.refund_status(payment, "../re_a", now) is None
+    with pytest.raises(payments.PartnerFailed, match="refund can't be read"):
+        payments.refund_of({"id": "re_x"}, payment, None, now)
+    assert payments.refund_of({"id": "re_x", "amount": 1}, None, None, now) is None
+    # The fake partners' refunds succeed at once: there is nothing to look up.
+    assert payments.FakePartner().refund_status(payment, "fake_re", now) is None
+    assert connect.FakeConnected("fake_acct_1").refund_status(payment, "fake_re", now) is None
+
+
+def test_a_refund_report_about_another_partners_or_companys_payment_records_nothing(conn, books):
+    said = payments.Refund(
+        books.payment, "re_other", Decimal("1.00"), "succeeded", "evt_1", datetime.now(UTC)
+    )
+    with conn.transaction():
+        assert refunds.record(conn, said, "stripe") is False  # the fake partner's payment
+        assert refunds.record(conn, said, "fake", pmc_id=uuid.uuid4()) is False
+    unknown = payments.Refund(
+        uuid.uuid4(), "re_none", Decimal("1.00"), "succeeded", "evt_2", datetime.now(UTC)
+    )
+    with conn.transaction():
+        assert refunds.record(conn, unknown, "fake") is False
+
+
+def test_a_payment_through_connect_is_refunded_only_by_its_platform(conn, books):
+    payment = refunds.payment_of(conn, books.payment)
+    connected = dataclasses.replace(payment, partner="fake_connect")
+    assert refunds.partners_for(payments.Resolver(None), conn, connected) == []
