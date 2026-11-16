@@ -127,7 +127,12 @@ class RefundMachine(RuleBasedStateMachine):
 
     @rule(part=PART)
     def the_owners_money_goes_out(self, part):
-        held = balance(self.conn, self.owner)
+        # A draw keeps back what the owner owes the company for a cover (migration
+        # 20261116000200), so a part of what is left after it goes out.
+        owed = self.conn.execute("SELECT trust_company_advance_owed(%s)", (self.owner,)).fetchone()[
+            0
+        ]
+        held = balance(self.conn, self.owner) - owed
         amount = cents(held * part / 100)
         if amount <= 0:
             return
