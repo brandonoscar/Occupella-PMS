@@ -303,6 +303,24 @@ def write_password_reset(
     return email_id
 
 
+def write_password_changed(
+    conn: psycopg.Connection[Any], pmc_id: UUID, kind: str, person_id: UUID, to: str
+) -> UUID:
+    """Writes the email telling a person their password was changed: an invite to their login,
+    which signed in already, was used (docs/edge-cases.md U-014, U-015). In the caller's
+    transaction; it carries no link."""
+    name, company = _names(conn, pmc_id, kind, person_id)
+    body = (
+        f"Hello {name},\n\n"
+        f"The password of your {company} login ({to}) was just changed, with an invite link"
+        f" {company} sent to this address. Your other sign-ins were ended.\n\n"
+        f"If it wasn't you, tell {company} right away: someone else may be signing in as you.\n\n"
+        f"{company}\n"
+    )
+    subject = f"Your {company} password was changed"
+    return _write(conn, pmc_id, "password_changed", kind, person_id, to, subject, body)
+
+
 def write_message(
     conn: psycopg.Connection[Any],
     pmc_id: UUID,
@@ -510,7 +528,7 @@ SELECT s.id FROM trust_staff AS s
 WHERE s.pmc_id = %s AND trust_staff_holds(s.pmc_id, s.id, 'admin')
 ORDER BY s.display_name COLLATE "C", s.id
 """
-Alert = Literal["nightly_failed", "deliveries_failing", "payment_reports_refused"]
+Alert = Literal["nightly_failed", "deliveries_failing", "payment_reports_refused", "backup_failing"]
 SUPPORT = "Whoever runs the server finds what to do in the PMS's docs/support.md."
 
 
@@ -523,6 +541,15 @@ def alert_text(kind: Alert, company: str, day: date, what: str, public_url: str)
             f"{company}: payments aren't reaching the books",
             f"{what}\n\nSettings, Company setup, Stripe keys says the same until a report lands:"
             f"\n{public_url.rstrip('/')}/settings/setup\n\n{SUPPORT}\n",
+        )
+    if kind == "backup_failing":
+        # The server's daily backup (scripts/backup-daily.sh, H-031): no good dump in 26 hours.
+        return (
+            f"{company}: the books haven't been backed up in over a day",
+            f"{what}\n\nUntil a backup works, a lost server or disk loses everything since the last"
+            " good one. Whoever runs the server looks at the backup service's log"
+            " (docker compose logs backup) and docs/backup.md.\n\n"
+            f"{SUPPORT}\n",
         )
     if kind == "nightly_failed":
         return (

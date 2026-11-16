@@ -114,3 +114,35 @@ def refuse_if_waiting(limiter: Limiter, address: str, what: str) -> None:
         f" minute{'' if minutes == 1 else 's'}",
         headers={"Retry-After": str(seconds)},
     )
+
+
+# How long a proxy PMS_TRUSTED_PROXIES doesn't name stays on the Dashboard after its last request
+# (docs/edge-cases.md H-067).
+PROXY_SEEN_WINDOW = 60 * 60.0
+# The proxies remembered at most, as the log names at most so many.
+PROXIES_REMEMBERED = 50
+
+
+class ProxiesSeen:
+    """The proxies whose requests carried X-Forwarded-For while PMS_TRUSTED_PROXIES names none
+    (H-067), each with when it was last heard from, in this process: the Dashboard tells admins
+    until none has been heard from for PROXY_SEEN_WINDOW. Fixing it takes a restart with the
+    setting, which starts this empty."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._seen: OrderedDict[str, float] = OrderedDict()
+
+    def saw(self, peer: str) -> None:
+        with self._lock:
+            self._seen[peer] = self._clock()
+            self._seen.move_to_end(peer)
+            while len(self._seen) > PROXIES_REMEMBERED:
+                self._seen.popitem(last=False)
+
+    def recent(self) -> list[str]:
+        """The proxies heard from within the window, by address."""
+        since = self._clock() - PROXY_SEEN_WINDOW
+        with self._lock:
+            return sorted(peer for peer, at in self._seen.items() if at > since)

@@ -54,6 +54,7 @@ from psycopg import sql
 from pms import (
     autopay,
     autopay_homes,
+    backups,
     connect,
     days,
     deployment,
@@ -203,7 +204,10 @@ def run_pmc(
         moved = autopay_homes.stop_moved(conn, pmc_id, chosen, account, day, sending, public_url)
         started = autopay.start_due(conn, pmc_id, day, name, sending, public_url)
         written = notices.write_scheduled(conn, pmc_id, day, public_url) if sending else None
+        # Backups that stopped (H-031): each admin emailed, once a day, while email goes out.
+        told = backups.alert_if_stale(conn, pmc_id, day, public_url) if sending else 0
     emails = moved.emails + started.emails + (0 if written is None else sum(vars(written).values()))
+    emails += told
     return Ran(
         pmc_id,
         run[0] + missed[0],

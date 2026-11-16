@@ -605,8 +605,11 @@ def leases(session: Staff, conn: Conn) -> list[LeaseOut]:
         "SELECT l.id, p.display_name, u.display_name, l.starts_on, l.ends_on, l.monthly_rent,"
         " array(SELECT jsonb_build_object('name', t.display_name, 'email', g.email)"
         "       FROM trust_lease_tenants AS lt JOIN trust_tenants AS t ON t.id = lt.tenant_id"
-        "       LEFT JOIN trust_logins AS g"
-        "         ON g.tenant_id IN (SELECT trust_tenant_records(t.pmc_id, t.id))"
+        # A tenant's first login not disabled (a company may have several, migration
+        # 20261116000500).
+        "       LEFT JOIN LATERAL (SELECT x.email FROM trust_logins AS x"
+        "         WHERE x.tenant_id IN (SELECT trust_tenant_records(t.pmc_id, t.id))"
+        "         ORDER BY x.disabled_at IS NOT NULL, x.created_at, x.id LIMIT 1) AS g ON true"
         '       WHERE lt.lease_id = l.id ORDER BY t.display_name COLLATE "C", t.id)'
         " FROM trust_leases AS l JOIN trust_units AS u ON u.id = l.unit_id"
         " JOIN trust_properties AS p ON p.id = u.property_id"

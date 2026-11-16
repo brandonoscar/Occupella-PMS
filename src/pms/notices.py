@@ -91,9 +91,10 @@ def address(conn: psycopg.Connection[Any], pmc_id: UUID, kind: Kind, person_id: 
         return str(row[0])
     if kind == "vendor":
         return None
+    # A tenant with several logins (a company) is written at the oldest that signs in.
     login = conn.execute(
         f"SELECT email FROM trust_logins WHERE pmc_id = %(pmc)s AND {signs_in_as(kind)}"  # noqa: S608
-        " AND disabled_at IS NULL",
+        " AND disabled_at IS NULL ORDER BY created_at, id LIMIT 1",
         {"pmc": pmc_id, "person": person_id},
     ).fetchone()
     return None if login is None else str(login[0])

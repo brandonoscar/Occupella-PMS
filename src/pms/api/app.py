@@ -131,6 +131,7 @@ from pms.api import (
     signers,
     signing,
     staff,
+    staff_invites,
     switching,
     tax_credit,
     tax_ids,
@@ -299,6 +300,19 @@ STAFF_FROM_HOST = (
 NO_HOST = "this server signs in no one through another app"
 HOST_UNAVAILABLE = "your sign-in can't be checked right now: try again in a minute"
 ONLY_WITH_INVITE = "a phone and whether texts are OK come only with an owner's or a tenant's invite"
+# An invite to a login that signs in already is only emailed (U-014, U-015): with no email to send
+# it, none is made.
+TAKEN_NO_EMAIL = {
+    "owner": "This owner signs in already, and this server sends no email: an invite to them goes"
+    " only by email, so nobody else can use it. They keep their password, or reset it themselves"
+    " from the sign-in page once this server sends email.",
+    "tenant": "This tenant signs in already, and this server sends no email: an invite to them"
+    " goes only by email, so nobody else can use it. They keep their password, or reset it"
+    " themselves from the sign-in page once this server sends email.",
+    "staff": "This staff member signs in already, and this server sends no email: an invite to"
+    " them goes only by email. Whoever runs the server can make them a link with"
+    " python -m pms.admin invite.",
+}
 
 
 # --- request and answer shapes ------------------------------------------------------------
@@ -320,6 +334,14 @@ class NewInvite(BaseModel):
     kind: Literal["staff", "owner", "tenant"]
     person_id: UUID
     email: Email
+    # Another login for a tenant beside those they have: a company's accounts payable or its
+    # facilities people (the founder, 11/15). Only a tenant's.
+    another: bool = False
+
+
+class EnableLogin(BaseModel):
+    # Why the login comes back, kept with the admin's name (U-010).
+    reason: Annotated[str, Field(min_length=1, max_length=500)]
 
 
 class InviteToken(BaseModel):
@@ -403,13 +425,19 @@ class Me(BaseModel):
 
 class InviteLink(BaseModel):
     login_id: UUID
-    url: str
-    expires_at: datetime
+    # The link, shown once; none for a login that signs in already (a password or a host's link):
+    # its invite is only emailed, so nobody but the person can use it (U-014, U-015).
+    url: str | None
+    expires_at: datetime | None
     # Whether the invite was also emailed, and who sends it: this server ("pms", written to its
     # outbox), or the app it is part of ("host", Settings.inviter). Neither: the link is shown
     # alone, for staff to give.
     emailed: bool
     sent_by: Literal["pms", "host"] | None
+    # Where an invite shown to nobody went (or goes once approved): staff read "sent to ...".
+    sent_to: str | None = None
+    # A staff member who signs in already: the request a second admin approves first (U-015).
+    waiting_for: UUID | None = None
 
 
 class InviteDetails(BaseModel):
@@ -562,6 +590,8 @@ def create_app(settings: Settings) -> FastAPI:
         throttle.SIGN_IN_FAILURES, throttle.SIGN_IN_WINDOW
     )
     app.state.resets_asked = throttle.Limiter(throttle.RESETS, throttle.RESET_WINDOW)
+    # Proxies sending X-Forwarded-For that PMS_TRUSTED_PROXIES doesn't name (H-067).
+    app.state.proxies_seen = throttle.ProxiesSeen()
 
     https = urlsplit(settings.public_url).scheme == "https"
     refused_from: set[str] = set()
@@ -569,8 +599,10 @@ def create_app(settings: Settings) -> FastAPI:
 
     def log_untrusted_proxy(request: Request) -> None:
         # Behind a proxy PMS_TRUSTED_PROXIES doesn't name, every visitor has the proxy's address
-        # (docs/edge-cases.md H-067, C-110, U-034): the log names it, each proxy once.
+        # (docs/edge-cases.md H-067, C-110, U-034): the log names it, each proxy once, and the
+        # Dashboard tells admins while it keeps happening (throttle.ProxiesSeen).
         peer = request.client.host if request.client is not None else "unknown"
+        app.state.proxies_seen.saw(peer)
         if peer in proxies_named or len(proxies_named) >= LOGGED_ORIGINS:
             return
         proxies_named.add(peer)
@@ -827,16 +859,42 @@ def create_app(settings: Settings) -> FastAPI:
         return me_for(conn, session)
 
     @app.post("/api/invites", status_code=201)
-    def invite(body: NewInvite, session: Staff, conn: Conn) -> InviteLink:
+    def invite(body: NewInvite, session: Staff, response: Response, conn: Conn) -> InviteLink:
         if body.kind == "staff" and not settings.password_sign_in:
             raise HTTPException(403, STAFF_FROM_HOST)
+        to = accounts.normalize_email(body.email)
+        hosted = settings.inviter is not None and body.kind != "staff"
+        login = accounts.login_to(conn, session.pmc_id, body.kind, body.person_id, to)
+        if login is not None and accounts.in_use(conn, login):
+            # Whoever saw its link could sign in as them (U-014, U-015): only emailed, or none.
+            if not hosted and app.state.email is None:
+                raise HTTPException(409, TAKEN_NO_EMAIL[body.kind])
+            if body.kind == "staff":
+                # A second admin approves first; then it is emailed (U-015).
+                asked = staff_invites.ask(conn, session, login)
+                response.status_code = 202
+                return InviteLink(
+                    login_id=login,
+                    url=None,
+                    expires_at=None,
+                    emailed=False,
+                    sent_by=None,
+                    sent_to=to,
+                    waiting_for=asked,
+                )
         made = accounts.create_invite(
-            conn, session.pmc_id, body.kind, body.person_id, body.email, session.person_id
+            conn,
+            session.pmc_id,
+            body.kind,
+            body.person_id,
+            body.email,
+            session.person_id,
+            another=body.another,
         )
         url = settings.invite_link(made.token)
-        to = accounts.normalize_email(body.email)
         sent_by: Literal["pms", "host"] | None = None
-        # The link is shown once whoever sends it, in case the email doesn't arrive.
+        # The link is shown once whoever sends it, in case the email doesn't arrive; never for a
+        # login that signs in already.
         if settings.inviter is not None and body.kind != "staff":
             # The app this server is part of sends an owner's or a tenant's invite in its own
             # email (ADR 0013). Committed first, so it is handed only an invite that stands: one
@@ -854,10 +912,51 @@ def create_app(settings: Settings) -> FastAPI:
             sent_by = "pms"
         return InviteLink(
             login_id=made.login_id,
-            url=url,
+            url=None if made.in_use else url,
             expires_at=made.expires_at,
             emailed=sent_by is not None,
             sent_by=sent_by,
+            sent_to=to if made.in_use else None,
+        )
+
+    @app.get("/api/invites/requests")
+    def invite_requests(session: Staff, conn: Conn) -> list[staff_invites.Waiting]:
+        """Staff members asked to be invited again, waiting for a second admin (U-015)."""
+        return staff_invites.waiting(conn, session)
+
+    @app.post("/api/invites/requests/{request_id}/approve", status_code=201)
+    def approve_invite_request(request_id: UUID, session: Staff, conn: Conn) -> InviteLink:
+        """Another admin approves: the invite is made and emailed to the staff member's own
+        address, never shown (U-015)."""
+        if app.state.email is None:
+            raise HTTPException(409, TAKEN_NO_EMAIL["staff"])
+        asked = staff_invites.approve(conn, session, request_id)
+        approval = staff_invites.record_approval(conn, session, request_id)
+        made = accounts.create_invite(
+            conn,
+            session.pmc_id,
+            "staff",
+            asked.staff_id,
+            asked.email,
+            session.person_id,
+            approval_id=approval,
+        )
+        email.write_invite(
+            conn,
+            session.pmc_id,
+            "staff",
+            asked.staff_id,
+            asked.email,
+            settings.invite_link(made.token),
+            made.expires_at,
+        )
+        return InviteLink(
+            login_id=made.login_id,
+            url=None,
+            expires_at=made.expires_at,
+            emailed=True,
+            sent_by="pms",
+            sent_to=asked.email,
         )
 
     @app.get("/api/password-reset")
@@ -907,7 +1006,13 @@ def create_app(settings: Settings) -> FastAPI:
                 phone = phones.e164(body.phone or "")
             except phones.BadPhone as bad:
                 raise HTTPException(422, str(bad)) from None
+        # A login that signed in already: its person is told their password changed (U-014).
+        replaced = accounts.replaces(conn, body.token)
         done = accounts.accept_invite(conn, body.token, body.password, body.code)
+        if replaced is not None and app.state.email is not None:
+            email.write_password_changed(
+                conn, replaced.pmc_id, replaced.kind, replaced.person_id, replaced.email
+            )
         if isinstance(done, accounts.Enrollment):
             return Enroll(totp_uri=done.totp_uri)
         if phone is not None and invited.text_consent is not None:
@@ -944,6 +1049,14 @@ def create_app(settings: Settings) -> FastAPI:
                 403, f"your roles don't let you change {deps.AREAS['people']}: an admin can add it"
             )
         accounts.disable_login(conn, session.pmc_id, login_id)
+
+    @app.post("/api/logins/{login_id}/enable", status_code=204)
+    def enable(login_id: UUID, body: EnableLogin, session: Staff, conn: Conn) -> None:
+        """An admin brings a disabled login back, saying why (U-010): it takes a new invite, and
+        its old sessions and password stay dead (the database checks the admin too)."""
+        if "admin" not in staff.roles_of(conn, session):
+            raise HTTPException(403, "only an admin brings a login back")
+        accounts.enable_login(conn, session.pmc_id, login_id, session.person_id, body.reason)
 
     @app.get("/api/reports/{name}", response_model=None)
     def report(

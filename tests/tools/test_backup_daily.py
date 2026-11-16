@@ -14,6 +14,9 @@ import stat
 import subprocess
 from datetime import date, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
+
+from helpers import make_pmc
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts/backup-daily.sh"
@@ -27,12 +30,23 @@ PG_RESTORE = """#!/usr/bin/env bash
 if [ "$1" = --version ]; then echo "pg_restore (PostgreSQL) 16.9"; exit 0; fi
 [ -z "$FAKE_UNREADABLE" ] && grep -q "^a dump of" "$2"
 """
+# psql's stand-in keeps what each run would record (its arguments, then the script it read), so no
+# test reaches a database by accident; FAKE_PSQL_DOWN plays a database it can't reach.
+PSQL = """#!/usr/bin/env bash
+{ printf '%s\\n' "$@"; cat; } >> "$PMS_BACKUP_DIR/../psql.log"
+[ -z "$FAKE_PSQL_DOWN" ]
+"""
 
 
-def run(tmp_path: Path, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+def run(
+    tmp_path: Path, *args: str, real_psql: bool = False, **env: str
+) -> subprocess.CompletedProcess[str]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
-    for name, text in (("pg_dump", PG_DUMP), ("pg_restore", PG_RESTORE)):
+    stand_ins = [("pg_dump", PG_DUMP), ("pg_restore", PG_RESTORE)]
+    if not real_psql:
+        stand_ins.append(("psql", PSQL))
+    for name, text in stand_ins:
         (bin_dir / name).write_text(text)
         (bin_dir / name).chmod(0o755)
     return subprocess.run(
@@ -139,6 +153,71 @@ def test_healthy_while_a_good_dump_is_less_than_26_hours_old(tmp_path):
 
     assert done.returncode == 1
     assert done.stderr == "unhealthy: no good dump in the last 26 hours\n"
+
+
+def recorded(tmp_path: Path) -> str:
+    return (tmp_path / "psql.log").read_text()
+
+
+def test_each_dump_is_recorded_for_the_app_made_or_failed(tmp_path):
+    """docs/edge-cases.md H-031: a backup that failed told nobody but its own log. Each dump's
+    result now goes to trust_backup_runs, a row per company, which the Dashboard and the admins'
+    email read."""
+    made = run(tmp_path, "once")
+    assert made.returncode == 0, made.stderr
+    today = made_today(tmp_path / "backups").isoformat()
+    log = recorded(tmp_path)
+    assert "ON_ERROR_STOP=1" in log
+    assert "ok=true" in log
+    assert f"detail=pms-{today}.dump, made and read back" in log
+    assert (
+        "INSERT INTO trust_backup_runs (pmc_id, ok, detail)"
+        " SELECT pmc_id, :'ok', :'detail' FROM trust_pmcs;" in log
+    )
+    (tmp_path / "psql.log").unlink()
+
+    failed = run(tmp_path, "once", FAKE_UNREADABLE="1")
+
+    assert failed.returncode != 0
+    log = recorded(tmp_path)
+    assert "ok=false" in log
+    assert f"detail=the backup of {today} failed: its reason is in the backup service's log" in log
+
+
+def test_a_result_that_cant_be_recorded_never_stops_the_backup(tmp_path):
+    done = run(tmp_path, "once", FAKE_PSQL_DOWN="1")
+
+    assert done.returncode == 0, done.stderr
+    assert len(dumps(tmp_path / "backups")) == 1
+    assert "note: this backup's result could not be recorded for the app" in done.stderr
+
+
+def test_the_record_lands_in_the_books_for_every_company(tmp_path, conn, database_url):
+    """The script's own SQL, through the real psql, against a database migrated as the install's
+    is: one row per company, as the database's owner the backup service dumps with."""
+    first, second = make_pmc(conn), make_pmc(conn)
+    url = urlsplit(database_url)
+    done = run(
+        tmp_path,
+        "once",
+        real_psql=True,
+        PGHOST=url.hostname or "localhost",
+        PGPORT=str(url.port or 5432),
+        PGUSER=url.username or "postgres",
+        PGDATABASE=url.path.lstrip("/"),
+    )
+
+    assert done.returncode == 0, done.stderr
+    assert "could not be recorded" not in done.stderr
+    rows = conn.execute(
+        "SELECT pmc_id, ok, detail FROM trust_backup_runs WHERE pmc_id = ANY(%s) ORDER BY pmc_id",
+        ([first.pmc_id, second.pmc_id],),
+    ).fetchall()
+    today = made_today(tmp_path / "backups").isoformat()
+    assert sorted(rows) == sorted(
+        (pmc, True, f"pms-{today}.dump, made and read back")
+        for pmc in (first.pmc_id, second.pmc_id)
+    )
 
 
 def test_the_next_dump_is_within_a_day(tmp_path):

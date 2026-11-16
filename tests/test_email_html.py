@@ -164,7 +164,8 @@ def test_every_kind_with_a_button_is_a_kind_of_email(conn):
 
     assert set(email_html.BUTTONS) <= kinds
     # These ask the reader to do nothing in the PMS: a receipt and a deposit statement carry
-    # their PDF and no link; an admin's alert names Run rent now or asks to look at the server.
+    # their PDF and no link; an admin's alert names Run rent now or asks to look at the server;
+    # a password changed says to tell the company if it wasn't them (U-014).
     assert kinds - set(email_html.BUTTONS) == {
         "message",
         "work_order",
@@ -174,6 +175,7 @@ def test_every_kind_with_a_button_is_a_kind_of_email(conn):
         "deposit_statement",
         # A refund on its way back to the tenant: it says so, and asks nothing.
         "payment_refund",
+        "password_changed",
     }
 
 

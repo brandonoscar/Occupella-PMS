@@ -300,3 +300,29 @@ def test_an_invite_needs_a_staff_session_whoever_sends_it(hosted, sent, conn):
     refused = invite(hosted, "owner", pmc.owners[0].owner_id, address("owner"))
     assert refused.status_code == 401
     assert sent.handed == []
+
+
+def test_an_invite_to_a_login_the_host_signs_in_is_handed_over_never_shown(
+    hosted, host, sent, conn
+):
+    """docs/edge-cases.md U-014: a host's link counts as a password. An invite to a login the
+    host signs in already goes to the host's email alone; staff never see its link."""
+    pmc = make_pmc(conn)
+    staff_signed_in(hosted, host, pmc)
+    tenant_id = tenant_of(conn, pmc)
+    to = address("tenant")
+    assert invite(hosted, "tenant", tenant_id, to).status_code == 201
+    host.signs_in("tenant", to)
+    with server(hosted.app.state.settings, host, sent) as person:
+        joined = person.post(
+            "/api/external-sign-in", json={"token": "tenant", "invite": sent.handed[0]["token"]}
+        )
+        assert joined.status_code == 200, joined.text
+
+    again = invite(hosted, "tenant", tenant_id, to)
+
+    assert again.status_code == 201, again.text
+    answer = again.json()
+    assert (answer["url"], answer["sent_to"], answer["sent_by"]) == (None, to, "host")
+    assert len(sent.handed) == 2
+    assert sent.handed[1]["token"] not in again.text

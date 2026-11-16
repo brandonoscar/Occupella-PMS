@@ -210,6 +210,10 @@ def test_each_kind_of_email_arrives_as_its_text_and_html_over_starttls(conn, app
         date(2026, 1, 20), "600.00",
     )  # fmt: skip
     email.write_bill_approval(app_conn, pmc.pmc_id, bill, URL)
+    # That owner told their password was changed: an invite to their login was used (U-014).
+    email.write_password_changed(
+        app_conn, pmc.pmc_id, "owner", second.owner_id, f"bill.{tag}@example.com"
+    )
     # A staff member's message to a vendor, with a web address in it.
     staff = add_staff(conn, pmc.pmc_id, "Writer Synthetic")
     email.write_message(
@@ -303,6 +307,7 @@ def test_each_kind_of_email_arrives_as_its_text_and_html_over_starttls(conn, app
         "message",
         "owner_statement",
         "owner_statement",
+        "password_changed",
         "payment_receipt",
         "reserve_low",
     ]

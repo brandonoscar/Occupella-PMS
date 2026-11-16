@@ -316,6 +316,14 @@ TABLES = {
     # the app inserts it at that sign-in, through an owner's or a tenant's invite or a staff
     # member's first sign-in.
     "trust_external_identities": {"SELECT", "INSERT"},
+    # Logins brought back, and staff invited again by two admins (migration 20261116000500):
+    # each an admin's insert, which the database checks.
+    "trust_login_enablings": {"SELECT", "INSERT"},
+    "trust_staff_invite_requests": {"SELECT", "INSERT"},
+    "trust_staff_invite_approvals": {"SELECT", "INSERT"},
+    # Each daily backup's result (migration 20261116000510): written by the backup service as the
+    # database's owner; the app reads it for the Dashboard and the admins' email.
+    "trust_backup_runs": {"SELECT"},
     # Years closed (migration 0106): written only by trust_close_year.
     "trust_year_closes": {"SELECT"},
     # The old system's past transactions (migration 0107), never posted.
@@ -497,6 +505,12 @@ AI_NEVER_READS = {
     "trust_logins",
     # Who a host app signs in as each login (docs/adr/0013-sign-in-through-a-host.md): credentials.
     "trust_external_identities",
+    # Logins brought back and staff invited again: who can sign in (migration 20261116000500).
+    "trust_login_enablings",
+    "trust_staff_invite_requests",
+    "trust_staff_invite_approvals",
+    # The server's backups: the operator's business, maybe in its database's words.
+    "trust_backup_runs",
     "trust_invites",
     "trust_sessions",
     "trust_session_activity",
@@ -817,6 +831,13 @@ FUNCTIONS = {
     "trust_check_move_out_notice()": set(),  # a trigger's: no one calls it
     "trust_check_request_change()": set(),  # a trigger's: no one calls it
     "trust_check_text_consent()": set(),  # a trigger's: no one calls it
+    # Logins brought back and staff invited again (migration 20261116000500): triggers', and
+    # whether a login signs in today, which the app asks of an invite.
+    "trust_check_login_enabling()": set(),
+    "trust_check_login_enabled()": set(),
+    "trust_check_staff_invite_request()": set(),
+    "trust_check_staff_invite_approval()": set(),
+    "trust_login_in_use(uuid)": {"trust_app"},
     "trust_check_payment_keys()": set(),  # a trigger's: no one calls it
     "trust_check_connected_account()": set(),  # a trigger's: no one calls it
     "trust_check_connected_account_state()": set(),  # a trigger's: no one calls it

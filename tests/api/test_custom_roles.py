@@ -21,6 +21,7 @@ NOT_AN_AREA = {
     "/api/staff/{staff_id}/roles": "changes a role: admin",
     "/api/logins/{login_id}/disable": "disables a login: a staff login takes admin, an owner's"
     " or a tenant's the area 'people' (checked by the route)",
+    "/api/logins/{login_id}/enable": "brings a disabled login back: admin",
     "/api/ai/keys": "makes an API key: admin",
     "/api/ai/keys/{key_id}/revoke": "takes an API key back: admin",
     "/api/custom-roles": "makes a custom role: admin",

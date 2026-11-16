@@ -692,18 +692,20 @@ def rent_roll(
     )
 
 
-# Whether a tenant (on t) can sign in to the portal: no login, invited (no password set yet),
-# active, or disabled; and their login's id. A record at another property linked to their first
-# (migration 0105) signs in through the first's login. A login a host app signs in (pms.external)
-# has no password, and is active.
+# Whether a tenant (on t) can sign in to the portal: no login, invited (no password set yet, or
+# none since it was brought back), active, or disabled; and their login's id. A record at another
+# property linked to their first (migration 0105) signs in through the first's login. A login a
+# host app signs in (pms.external) has no password, and is active. A tenant with several logins (a
+# company, migration 20261116000500) reads as its best: an active one, else one invited, else one
+# disabled, the oldest first; its page lists every one (directory.TENANT_LOGINS).
 PORTAL = """
-LEFT JOIN trust_logins AS g
-  ON g.pmc_id = t.pmc_id AND g.tenant_id IN (SELECT trust_tenant_records(t.pmc_id, t.id))
 LEFT JOIN LATERAL (
-    SELECT g.id AS login_id
-    WHERE EXISTS (SELECT 1 FROM trust_login_secrets AS x WHERE x.login_id = g.id)
-       OR EXISTS (SELECT 1 FROM trust_external_identities AS e WHERE e.login_id = g.id)
-) AS s ON true
+    SELECT x.id, x.email, x.disabled_at FROM trust_logins AS x
+    WHERE x.pmc_id = t.pmc_id AND x.tenant_id IN (SELECT trust_tenant_records(t.pmc_id, t.id))
+    ORDER BY x.disabled_at IS NOT NULL, NOT trust_login_in_use(x.id), x.created_at, x.id
+    LIMIT 1
+) AS g ON true
+LEFT JOIN LATERAL (SELECT g.id AS login_id WHERE trust_login_in_use(g.id)) AS s ON true
 """
 PORTAL_STATUS = """
 CASE WHEN g.id IS NULL THEN 'no login' WHEN g.disabled_at IS NOT NULL THEN 'disabled'
