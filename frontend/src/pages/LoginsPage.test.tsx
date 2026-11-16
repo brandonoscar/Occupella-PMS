@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Me } from "../api";
 import { LoginsPage } from "./LoginsPage";
@@ -151,6 +151,29 @@ describe("LoginsPage", () => {
       .toBeTruthy();
     expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST").map(([path]) => path))
       .toEqual(["/api/invites/requests/r1/approve"]);
+  });
+
+  it("still says the invite was emailed once the last request waiting leaves the list", async () => {
+    let waiting: unknown[] = [WAITING[0]];
+    const fetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (init?.method === "POST" && path.endsWith("/approve")) {
+        waiting = [];
+        return new Response(JSON.stringify({ url: null, emailed: true, sent_to: "books@example.com" }), { status: 201 });
+      }
+      const body = path === "/api/people" ? PEOPLE : path === "/api/invites/requests" ? waiting : [];
+      return new Response(JSON.stringify(body), { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetch);
+    render(<LoginsPage me={ME} />);
+    const list = await screen.findByRole("list", { name: "Invites waiting for a second admin" });
+    fireEvent.click(within(list).getByRole("button", { name: "Approve" }));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Approve and email" }));
+
+    expect(await screen.findByText("Invite emailed to books@example.com. Bookkeeper 1 signs in already, so its link isn't shown."))
+      .toBeTruthy();
+    await waitFor(() => expect(screen.queryByRole("list", { name: "Invites waiting for a second admin" })).toBeNull());
+    expect(screen.getByText("Invite emailed to books@example.com. Bookkeeper 1 signs in already, so its link isn't shown."))
+      .toBeTruthy();
   });
 
   it("says when nobody has that status, and why the list can't be read", async () => {

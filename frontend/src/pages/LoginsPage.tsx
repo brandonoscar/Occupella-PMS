@@ -62,9 +62,10 @@ function WaitingInvites({ me, waiting, refresh }: { me: Me; waiting: InviteReque
   const { said, error, record } = useRecord(refresh);
   const { ask, prompt } = useConfirm();
   const admin = (me.roles ?? []).includes("admin");
-  if (waiting.length === 0) return null;
+  // What the approval did stays said once the last one leaves the list, as the card goes.
   return (
-    <Card title="Waiting for a second admin">
+    <>
+    {waiting.length > 0 && <Card title="Waiting for a second admin">
       <ul aria-label="Invites waiting for a second admin" className="flex flex-col gap-3">
         {waiting.map((request) => (
           <li key={request.id} aria-label={request.name} className="flex flex-wrap items-center justify-between gap-3">
@@ -88,10 +89,11 @@ function WaitingInvites({ me, waiting, refresh }: { me: Me; waiting: InviteReque
           </li>
         ))}
       </ul>
-      <Said>{said}</Said>
-      <Notice tone="error">{error}</Notice>
-      {prompt}
-    </Card>
+    </Card>}
+    <Said>{said}</Said>
+    <Notice tone="error">{error}</Notice>
+    {prompt}
+    </>
   );
 }
 
