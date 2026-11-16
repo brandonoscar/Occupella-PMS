@@ -25,15 +25,15 @@ answer in the portal for everything that can fail.
 
 | Area | Cases | Tested | Guarded | Open | Open, high risk |
 |---|---|---|---|---|---|
-| [Money and the ledger](#money-and-the-ledger) | 157 | 126 | 8 | 23 | 1 |
-| [Dates, time zones and calendars](#dates-time-zones-and-calendars) | 164 | 101 | 15 | 48 | 2 |
+| [Money and the ledger](#money-and-the-ledger) | 157 | 127 | 8 | 22 | 0 |
+| [Dates, time zones and calendars](#dates-time-zones-and-calendars) | 164 | 102 | 15 | 47 | 1 |
 | [Concurrency and retries](#concurrency-and-retries) | 144 | 77 | 30 | 37 | 0 |
-| [Partners and outside services down, slow or wrong](#partners-and-outside-services-down-slow-or-wrong) | 180 | 93 | 12 | 75 | 10 |
+| [Partners and outside services down, slow or wrong](#partners-and-outside-services-down-slow-or-wrong) | 180 | 100 | 12 | 68 | 3 |
 | [Bad files and imports](#bad-files-and-imports) | 154 | 74 | 17 | 63 | 0 |
-| [People doing the unexpected, permissions and security](#people-doing-the-unexpected-permissions-and-security) | 170 | 106 | 11 | 53 | 4 |
-| [Hosting, operations and the portal's failure states](#hosting-operations-and-the-portals-failure-states) | 176 | 84 | 14 | 78 | 2 |
+| [People doing the unexpected, permissions and security](#people-doing-the-unexpected-permissions-and-security) | 170 | 110 | 11 | 49 | 0 |
+| [Hosting, operations and the portal's failure states](#hosting-operations-and-the-portals-failure-states) | 176 | 86 | 14 | 76 | 0 |
 | [The AI link: drafts, events, webhooks and the MCP server](#the-ai-link-drafts-events-webhooks-and-the-mcp-server) | 57 | 40 | 10 | 7 | 0 |
-| **All** | **1202** | **701** | **117** | **384** | **19** |
+| **All** | **1202** | **716** | **117** | **369** | **4** |
 
 ## Open, high risk: the work list
 
@@ -42,11 +42,10 @@ its ten most pressing, each with the test that would close it.
 
 **Money and the ledger**
 
-- M-153: A lease ends mid-month after its tenant paid a monthly fee the company keeps in full
+None.
 
 **Dates, time zones and calendars**
 
-- D-129: Tenants who moved out before the lease's last day
 - D-163: A company ahead of UTC (Europe, Asia, Australia)
 
 **Concurrency and retries**
@@ -55,14 +54,7 @@ None.
 
 **Partners and outside services down, slow or wrong**
 
-- P-028: Staff refund a tenant, all or part, from Stripe's dashboard (charge.refunded)
 - P-034: A company with two operating trust bank accounts and one Stripe payout account
-- P-061: An owner's payment refunded in Stripe, or a dispute on it won
-- P-115: The bank returns an owner's ACH draw (account closed, no account)
-- P-116: The bank returns a vendor's ACH payment
-- P-121: A printed check is lost, misprinted or voided
-- P-130: The wrong statement imported (another account's, wrong days, wrong signs)
-- P-167: A card dispute for part of a payment through Stripe Connect
 - P-168: Stripe's fee on a failed ACH payment ($4.00 per its pricing, NOT VERIFIED), through Connect or a company's own keys
 - P-169: A company's Stripe account pays out to a bank account other than its operating trust account (set in Stripe's onboarding)
 
@@ -72,15 +64,11 @@ None.
 
 **People doing the unexpected, permissions and security**
 
-- U-010: An owner's or tenant's login is disabled by mistake
-- U-014: A staff member uses the invite link shown on screen to become an owner or tenant who already has a password
-- U-015: An admin re-invites another staff member (an approver, the trust account's broker) and uses the link
-- U-100: A tenant left a lease others stay on
+None.
 
 **Hosting, operations and the portal's failure states**
 
-- H-031: The daily backup fails (password changed, pg_dump error, disk)
-- H-067: PMS_TRUSTED_PROXIES empty behind a proxy on another host or network
+None.
 
 **The AI link: drafts, events, webhooks and the MCP server**
 
