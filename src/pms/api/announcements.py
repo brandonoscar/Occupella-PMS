@@ -154,7 +154,11 @@ WHERE a.pmc_id = %(pmc)s
         JOIN trust_leases AS l ON l.id = lt.lease_id
         JOIN trust_units AS u ON u.id = l.unit_id
         WHERE lt.tenant_id = ANY(%(records)s) AND u.property_id = a.property_id
-          AND (l.ends_on IS NULL OR l.ends_on >= %(day)s)))
+          AND (l.ends_on IS NULL OR l.ends_on >= %(day)s)
+          -- A lease they left while others stayed is no longer theirs to hear about (U-100).
+          AND NOT EXISTS (SELECT 1 FROM trust_lease_departures AS d
+                          WHERE d.lease_id = lt.lease_id AND d.tenant_id = lt.tenant_id
+                            AND d.left_on < %(day)s)))
 ORDER BY a.created_at DESC, a.id
 LIMIT %(shown)s
 """

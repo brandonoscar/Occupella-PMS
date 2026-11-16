@@ -175,11 +175,23 @@ def tenant_receipt(session: Tenant, conn: Conn, transfer_id: str) -> Response:
         receipt = receipt_of(conn, session.pmc_id, transfer_id)
     except HTTPException:
         raise HTTPException(404, "no such payment of yours") from None
+    # A tenant who left the lease keeps the receipts of what was paid by their day, and reads
+    # nothing paid after it (U-100).
     if (
         conn.execute(
-            "SELECT 1 FROM trust_lease_tenants WHERE pmc_id = %s AND lease_id = %s"
-            " AND tenant_id IN (SELECT trust_tenant_records(%s, %s))",
-            (session.pmc_id, receipt.lease_id, session.pmc_id, session.person_id),
+            "SELECT 1 FROM trust_lease_tenants AS lt"
+            " LEFT JOIN trust_lease_departures AS d"
+            "   ON d.lease_id = lt.lease_id AND d.tenant_id = lt.tenant_id"
+            " WHERE lt.pmc_id = %s AND lt.lease_id = %s"
+            " AND lt.tenant_id IN (SELECT trust_tenant_records(%s, %s))"
+            " AND (d.left_on IS NULL OR d.left_on >= %s)",
+            (
+                session.pmc_id,
+                receipt.lease_id,
+                session.pmc_id,
+                session.person_id,
+                receipt.received_on,
+            ),
         ).fetchone()
         is None
     ):

@@ -78,10 +78,15 @@ LEFT JOIN LATERAL (
 WHERE r.pmc_id = %(pmc)s AND {where}
 ORDER BY r.submitted_at DESC, r.id
 """
+# The requests of a tenant's leases; of one they left while others stayed, those filed by their
+# day alone (U-100).
 FOR_TENANT = (
     "r.lease_id IN (SELECT lt.lease_id FROM trust_lease_tenants AS lt"
+    " LEFT JOIN trust_lease_departures AS d"
+    "   ON d.lease_id = lt.lease_id AND d.tenant_id = lt.tenant_id"
     " WHERE lt.pmc_id = %(pmc)s"
-    " AND lt.tenant_id IN (SELECT trust_tenant_records(%(pmc)s, %(person)s)))"
+    " AND lt.tenant_id IN (SELECT trust_tenant_records(%(pmc)s, %(person)s))"
+    " AND (d.left_on IS NULL OR trust_pmc_day(r.pmc_id, r.submitted_at) <= d.left_on))"
 )
 ONE = "r.id = %(request)s"
 EVERY = "true"

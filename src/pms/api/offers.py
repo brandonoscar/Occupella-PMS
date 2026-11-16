@@ -820,8 +820,11 @@ def tenant_leases(conn: psycopg.Connection[Any], session: accounts.Session) -> l
     return [
         row[0]
         for row in conn.execute(
-            "SELECT lease_id FROM trust_lease_tenants WHERE pmc_id = %s"
-            " AND tenant_id IN (SELECT trust_tenant_records(%s, %s))",
+            # A lease the tenant left while others stayed renews without them (U-100).
+            "SELECT lt.lease_id FROM trust_lease_tenants AS lt WHERE lt.pmc_id = %s"
+            " AND lt.tenant_id IN (SELECT trust_tenant_records(%s, %s))"
+            " AND NOT EXISTS (SELECT 1 FROM trust_lease_departures AS d"
+            "                 WHERE d.lease_id = lt.lease_id AND d.tenant_id = lt.tenant_id)",
             (session.pmc_id, session.pmc_id, session.person_id),
         ).fetchall()
     ]

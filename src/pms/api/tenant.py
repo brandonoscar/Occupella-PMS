@@ -145,6 +145,14 @@ JOIN pgledger_accounts AS b ON b.id = a.ledger_account_id
 WHERE lt.lease_id = ANY(%s)
 GROUP BY lt.lease_id
 """
+# The security deposit under one tenant's own name.
+OWN_DEPOSIT = """
+SELECT coalesce(sum(b.balance), 0)
+FROM trust_ledger_accounts AS a
+JOIN pgledger_accounts AS b ON b.id = a.ledger_account_id
+WHERE a.tenant_id = %s AND a.kind = 'tenant_deposit'
+  AND coalesce(a.deposit_kind, 'security') = 'security'
+"""
 
 
 def next_charge(conn: psycopg.Connection[Any], lease_id: UUID, on: date) -> NextCharge | None:
@@ -229,6 +237,9 @@ class Lease(BaseModel):
     files: list[LeaseFile]
     # The latest notice to move out a tenant on it gave, if any.
     move_out_notice: leaving.MoveOutNotice | None = None
+    # The day they left the lease while others stayed on it (migration 0080): they read it only
+    # up to that day, and nothing of it after (docs/edge-cases.md U-100).
+    left_on: date | None = None
 
 
 class Photo(BaseModel):
@@ -295,6 +306,23 @@ def still_on(conn: psycopg.Connection[Any], session: accounts.Session, lease_id:
     return tenant
 
 
+def left_on(conn: psycopg.Connection[Any], lease_id: UUID, tenant: UUID) -> date | None:
+    """The day a tenant's record left a lease others stayed on (migration 0080), if it did: the
+    lease's ledger, charges, payments, files and notices read to them only up to that day, and
+    nothing of it after (U-100). Their own deposit statement and receipts up to then stay."""
+    row = conn.execute(
+        "SELECT left_on FROM trust_lease_departures WHERE lease_id = %s AND tenant_id = %s",
+        (lease_id, tenant),
+    ).fetchone()
+    return None if row is None else row[0]
+
+
+def through(conn: psycopg.Connection[Any], session: accounts.Session, lease_id: UUID) -> date:
+    """The last day of a lease the tenant reads: their departure day, else the end of time."""
+    left = left_on(conn, lease_id, lease_of(conn, session, lease_id))
+    return date.max if left is None else left
+
+
 @router.get("/leases")
 def leases(session: Tenant, conn: Conn) -> list[Lease]:
     """Every lease the tenant is on, at any property, newest first, with its balance due at the
@@ -303,16 +331,19 @@ def leases(session: Tenant, conn: Conn) -> list[Lease]:
     mine = {"on": on, "pmc": session.pmc_id, "person": session.person_id}
     rows = conn.execute(
         "SELECT l.id, p.display_name, u.display_name, trust_unit_shown(u.id),"  # noqa: S608
-        " l.starts_on, l.ends_on,"
+        " l.starts_on, l.ends_on, d.left_on, mine.tenant_id,"
         " trust_rent_on(l.id, %(on)s), trust_rent_due_day(l.id, %(on)s),"
         " array(SELECT t.display_name FROM trust_lease_tenants AS everyone"
         "       JOIN trust_tenants AS t ON t.id = everyone.tenant_id"
         '       WHERE everyone.lease_id = l.id ORDER BY t.display_name COLLATE "C", t.id),'
-        " (SELECT b.balance FROM trust_report_tenant_ledger(l.pmc_id, l.id, %(on)s) AS b"
+        " (SELECT b.balance FROM trust_report_tenant_ledger("
+        "    l.pmc_id, l.id, least(%(on)s, d.left_on)) AS b"
         "  WHERE b.item = 'balance'),"
         " EXISTS (SELECT 1 FROM trust_deposit_returns AS r WHERE r.lease_id = l.id)"
         " FROM trust_lease_tenants AS mine"
         " JOIN trust_leases AS l ON l.id = mine.lease_id"
+        " LEFT JOIN trust_lease_departures AS d"
+        "   ON d.lease_id = mine.lease_id AND d.tenant_id = mine.tenant_id"
         " JOIN trust_units AS u ON u.id = l.unit_id"
         " JOIN trust_properties AS p ON p.id = u.property_id"
         f" WHERE mine.pmc_id = %(pmc)s AND {MINE}"
@@ -320,6 +351,9 @@ def leases(session: Tenant, conn: Conn) -> list[Lease]:
         mine,
     ).fetchall()
     insured = rent_api.renters_insurance(conn, session.pmc_id, on)
+    # Each lease's last day as the tenant reads it: their departure day (U-100).
+    upto = {row[0]: date.max if row[6] is None else row[6] for row in rows}
+    gone = {lease for lease, last in upto.items() if last < on}
     paid: dict[UUID, list[rent_api.Paid]] = {}
     # What staff wrote about a payment and its files stay with staff.
     for lease, transfer, event_at, amount, reference, method, bounced, *_staff_only in (
@@ -329,6 +363,8 @@ def leases(session: Tenant, conn: Conn) -> list[Lease]:
             rent_api.PAYMENTS, {"pmc": session.pmc_id, "lease": row[0]}
         ).fetchall()
     ):
+        if event_at.astimezone(UTC).date() > upto[lease]:
+            continue  # paid after they left the lease
         paid.setdefault(lease, []).append(
             rent_api.Paid(
                 transfer_id=transfer,
@@ -344,7 +380,10 @@ def leases(session: Tenant, conn: Conn) -> list[Lease]:
         "SELECT c.lease_id, c.effective_on, c.monthly_rent, c.notice_given_on"  # noqa: S608
         " FROM trust_rent_changes AS c"
         " JOIN trust_lease_tenants AS mine ON mine.lease_id = c.lease_id"
+        " LEFT JOIN trust_lease_departures AS d"
+        "   ON d.lease_id = mine.lease_id AND d.tenant_id = mine.tenant_id"
         f" WHERE mine.pmc_id = %(pmc)s AND {MINE} AND c.effective_on > %(on)s"
+        " AND (d.left_on IS NULL OR c.effective_on <= d.left_on)"
         " ORDER BY c.effective_on",
         mine,
     ).fetchall():
@@ -355,13 +394,27 @@ def leases(session: Tenant, conn: Conn) -> list[Lease]:
                 notice_given_on=notice,
             )
         )
-    files = {row[0]: files_of(conn, session.pmc_id, row[0]) for row in rows}
-    notices_given = {row[0]: leaving.notice_of(conn, session.pmc_id, row[0]) for row in rows}
+    files = {row[0]: files_of(conn, session.pmc_id, row[0], upto[row[0]]) for row in rows}
+    notices_given = {
+        row[0]: leaving.notice_of(conn, session.pmc_id, row[0], upto[row[0]]) for row in rows
+    }
     asked = {row[0]: rent_api.deposits_asked(conn, session.pmc_id, row[0]) for row in rows}
-    held_deposits = {
+    held_deposits: dict[UUID, str | None] = {
         lease: rent_api.cents(held)
         for lease, held in conn.execute(DEPOSIT_HELD, ([row[0] for row in rows],)).fetchall()
         if held > 0
+    }
+    # A tenant who left holds only what is under their own name, if anything stayed with them.
+    for row in rows:
+        if row[6] is not None:
+            own = conn.execute(OWN_DEPOSIT, (row[7],)).fetchone()
+            assert own is not None
+            held_deposits[row[0]] = rent_api.cents(own[0]) if own[0] > 0 else None
+    # The next charge not entered yet, of a lease the tenant still reads by its due day.
+    upcoming = {
+        lease: found
+        for lease in upto
+        if (found := next_charge(conn, lease, on)) is not None and found.due_on <= upto[lease]
     }
     return [
         Lease(
@@ -376,27 +429,42 @@ def leases(session: Tenant, conn: Conn) -> list[Lease]:
             rent_changes=coming.get(lease, []),
             tenants=list(names),
             balance_due=exports.text(balance),
-            in_effect=starts <= on and (ends is None or on <= ends),
+            in_effect=starts <= on and (ends is None or on <= ends) and lease not in gone,
             each_month=[]
-            if ends is not None and ends < on
+            if (ends is not None and ends < on) or lease in gone
             else monthly(conn, lease, starts, rent, on),
-            next_charge=next_charge(conn, lease, on),
+            next_charge=upcoming.get(lease),
             coming_due=[
                 ComingDue(due_on=due, kind=kind, memo=memo, open=rent_api.cents(left))
                 for _, _, due, kind, memo, _, left in rent_api.charges_open(
                     conn, session.pmc_id, lease
                 )
-                if due > on
+                if on < due <= upto[lease]
             ],
             deposit_returned=returned,
-            deposit_asked=asked[lease].get(lease),
+            deposit_asked=None if lease in gone else asked[lease].get(lease),
             deposit_held=held_deposits.get(lease),
-            renters_insurance=insured.get(lease),
+            renters_insurance=None if lease in gone else insured.get(lease),
             payments=paid.get(lease, []),
             files=files[lease],
             move_out_notice=notices_given[lease],
+            left_on=departed,
         )
-        for lease, prop, unit, shown, starts, ends, rent, due_day, names, balance, returned in rows
+        for (
+            lease,
+            prop,
+            unit,
+            shown,
+            starts,
+            ends,
+            departed,
+            _,
+            rent,
+            due_day,
+            names,
+            balance,
+            returned,
+        ) in rows
     ]
 
 
@@ -411,14 +479,18 @@ WHERE c.pmc_id = %s AND c.lease_id = %s
 LEASE_DOCUMENTS = """
 SELECT d.id, d.title, d.uploaded_by_tenant IS NOT NULL FROM trust_documents AS d
 WHERE d.pmc_id = %s AND d.lease_id = %s AND d.kind = 'lease_document'
+  AND trust_pmc_day(d.pmc_id, d.created_at) <= %s
   AND NOT EXISTS (SELECT 1 FROM trust_document_removals AS r WHERE r.document_id = d.id)
 ORDER BY d.created_at DESC, d.id
 """
 
 
-def files_of(conn: psycopg.Connection[Any], pmc_id: UUID, lease: UUID) -> list[LeaseFile]:
+def files_of(
+    conn: psycopg.Connection[Any], pmc_id: UUID, lease: UUID, upto: date = date.max
+) -> list[LeaseFile]:
     """A lease's files a tenant on it downloads: the lease as signed and, when it was signed on
-    the PMS's own page, its signing certificate; then the lease's documents, newest first."""
+    the PMS's own page, its signing certificate; then the lease's documents kept by `upto` (a
+    tenant who left, their day), newest first."""
     base = f"/api/tenant/leases/{lease}"
     found = []
     signed = conn.execute(SIGNED, (esign.PARTNER, pmc_id, lease)).fetchone()
@@ -440,7 +512,7 @@ def files_of(conn: psycopg.Connection[Any], pmc_id: UUID, lease: UUID) -> list[L
             url=f"{base}/documents/{document}",
             from_tenant=mine,
         )
-        for document, title, mine in conn.execute(LEASE_DOCUMENTS, (pmc_id, lease)).fetchall()
+        for document, title, mine in conn.execute(LEASE_DOCUMENTS, (pmc_id, lease, upto)).fetchall()
     ]
     return found
 
@@ -539,12 +611,12 @@ def signing_certificate(session: Tenant, conn: Conn, lease_id: UUID) -> Response
 @router.get("/leases/{lease_id}/documents/{document_id}")
 def lease_document(session: Tenant, conn: Conn, lease_id: UUID, document_id: UUID) -> Response:
     """One of the lease's documents staff keep on its Files tab; any other reads as not found."""
-    lease_of(conn, session, lease_id)
+    upto = through(conn, session, lease_id)
     if (
         conn.execute(
             "SELECT 1 FROM trust_documents WHERE pmc_id = %s AND id = %s AND lease_id = %s"
-            " AND kind = 'lease_document'",
-            (session.pmc_id, document_id, lease_id),
+            " AND kind = 'lease_document' AND trust_pmc_day(pmc_id, created_at) <= %s",
+            (session.pmc_id, document_id, lease_id, upto),
         ).fetchone()
         is None
     ):
@@ -577,12 +649,17 @@ def monthly(
 def ledger_table(
     conn: psycopg.Connection[Any], session: accounts.Session, lease_id: UUID, as_of: date | None
 ) -> exports.Table:
-    lease_of(conn, session, lease_id)
-    through = as_of or today(conn, session.pmc_id)
-    table = exports.run_report(
-        conn, "trust_report_tenant_ledger", [session.pmc_id, lease_id, through]
-    )
-    return exports.Table(f"Tenant ledger through {through.isoformat()}", table.columns, table.rows)
+    last = shown_through(conn, session, lease_id, as_of)
+    table = exports.run_report(conn, "trust_report_tenant_ledger", [session.pmc_id, lease_id, last])
+    return exports.Table(f"Tenant ledger through {last.isoformat()}", table.columns, table.rows)
+
+
+def shown_through(
+    conn: psycopg.Connection[Any], session: accounts.Session, lease_id: UUID, as_of: date | None
+) -> date:
+    """The day a tenant's ledger runs through: the day asked (today by default), never past the
+    day they left the lease (U-100)."""
+    return min(as_of or today(conn, session.pmc_id), through(conn, session, lease_id))
 
 
 @router.get("/leases/{lease_id}/ledger")
@@ -596,7 +673,7 @@ def ledger(
     line with the charge, payment or returned payment it shows, which opens its source."""
     rows = Rows.of(ledger_table(conn, session, lease_id, as_of))
     return ledger_sources.ledger_rows(
-        conn, session.pmc_id, lease_id, rows, as_of or today(conn, session.pmc_id)
+        conn, session.pmc_id, lease_id, rows, shown_through(conn, session, lease_id, as_of)
     )
 
 
@@ -609,9 +686,9 @@ def ledger_source(
     source_id: Annotated[str, Path(max_length=64)],
 ) -> ledger_sources.Source:
     """Where a line of the tenant's ledger came from: a charge, or a payment and its receipt. A
-    line of a lease they aren't on reads as not found."""
-    lease_of(conn, session, lease_id)
-    return ledger_sources.tenant_source(conn, session.pmc_id, lease_id, kind, source_id)
+    line of a lease they aren't on, or dated after they left it, reads as not found."""
+    upto = through(conn, session, lease_id)
+    return ledger_sources.tenant_source(conn, session.pmc_id, lease_id, kind, source_id, upto)
 
 
 @router.get("/leases/{lease_id}/ledger/download")

@@ -25,14 +25,17 @@ class MoveOutNotice(BaseModel):
 NOTICE = """
 SELECT n.leaving_on, n.note, t.display_name, n.created_at
 FROM trust_move_out_notices AS n JOIN trust_tenants AS t ON t.id = n.tenant_id
-WHERE n.pmc_id = %s AND n.lease_id = %s
+WHERE n.pmc_id = %s AND n.lease_id = %s AND trust_pmc_day(n.pmc_id, n.created_at) <= %s
 ORDER BY n.created_at DESC, n.id DESC LIMIT 1
 """
 
 
-def notice_of(conn: psycopg.Connection[Any], pmc_id: UUID, lease: UUID) -> MoveOutNotice | None:
-    """The latest notice to move out given for a lease, if any."""
-    row = conn.execute(NOTICE, (pmc_id, lease)).fetchone()
+def notice_of(
+    conn: psycopg.Connection[Any], pmc_id: UUID, lease: UUID, upto: date = date.max
+) -> MoveOutNotice | None:
+    """The latest notice to move out given for a lease by `upto` (a tenant who left it reads it
+    only up to their day, U-100), if any."""
+    row = conn.execute(NOTICE, (pmc_id, lease, upto)).fetchone()
     if row is None:
         return None
     leaving_on, note, by, at = row

@@ -94,6 +94,8 @@ export type Lease = {
   }[];
   // The latest notice to move out a tenant on it gave, if any.
   move_out_notice?: MoveOutNotice | null;
+  // The day they left the lease while others stayed on it: it reads only up to that day (U-100).
+  left_on?: string | null;
 };
 
 // The tenant portal's sections (the portals' second version): each a page of its own in the
@@ -225,6 +227,11 @@ export function leaseLabel(lease: Lease, today: string): string {
 // A lease's term as the tenant reads it: "Month-to-month since 12/01/2025", or its two days.
 export function leaseTermLabel(startsOn: string, endsOn: string | null): string {
   return endsOn ? `${usDate(startsOn)} to ${usDate(endsOn)}` : `Month-to-month since ${usDate(startsOn)}`;
+}
+
+// What a tenant who left a lease others stay on reads at its top (U-100).
+export function leftLine(leftOn: string): string {
+  return `You left this lease on ${usDate(leftOn)}. It shows what was charged, paid and filed up to that day.`;
 }
 
 // The lease shown first: the one in effect, else the newest.
@@ -361,9 +368,14 @@ export function TenantHome({ me, section = "overview" }: { me: Me; section?: Ten
                 </div>
               ))}
             </dl>
+            {lease.left_on && (
+              <p className="mt-4 text-sm text-ink" data-testid="left-lease">{leftLine(lease.left_on)}</p>
+            )}
             {section === "overview" && (
             <div className="mt-6 border-t border-line-strong pt-4">
-              <p className="text-sm text-ink-subtle">Balance due today</p>
+              <p className="text-sm text-ink-subtle">
+                {lease.left_on ? `Balance on ${usDate(lease.left_on)}` : "Balance due today"}
+              </p>
               <p className="text-xl leading-tight font-semibold" data-testid="balance-due">
                 {money(lease.balance_due)}
               </p>
