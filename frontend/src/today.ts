@@ -28,6 +28,25 @@ export type Unreconciled = {
   // That preparation, for Approve on the Dashboard.
   prepared?: Prepared | null;
 };
+export type PayoutBank = {
+  bank_account_id: string;
+  bank_account: string;
+  standing: "doesn't match" | "unknown";
+  payout_last4: string | null;
+  bank_last4: string | null;
+};
+
+// "Stripe pays out to ••••9999, not this trust account (••••1111): no payments online until it does."
+function payoutBankLine(bank: PayoutBank): string {
+  if (bank.standing === "doesn't match") {
+    return `Stripe pays out to ••••${bank.payout_last4 ?? ""}, not this trust account (••••${bank.bank_last4 ?? ""}):`
+      + " no payments online until it does";
+  }
+  return bank.bank_last4 === null
+    ? "Record this trust account's last four: no payments online until Stripe is known to pay out to it"
+    : "Stripe hasn't said where it pays out: confirm it from your Stripe dashboard before payments go online";
+}
+
 export type Today = {
   on: string;
   late_rent: LateLease[];
@@ -59,6 +78,9 @@ export type Today = {
   rent_not_posted?: RentNotPosted | null;
   // Autopays stopped because the company's payments account changed (docs/edge-cases.md P-065).
   autopays_moved?: AutopayMoved[];
+  // To an admin: trust bank accounts whose Stripe account pays out elsewhere, or isn't known to
+  // pay out to them, so they take no payment online (docs/edge-cases.md P-169).
+  payout_banks?: PayoutBank[];
   // Card disputes open for part of a payment: only that part came off the books (P-167).
   part_disputes?: PartDispute[];
   // Admins only: what the server itself needs. No good backup in over a day (H-031), proxies
@@ -390,6 +412,11 @@ export function attentionRows(today: Today): AttentionRow[] {
         + " they were emailed to set it up again",
       due: moved.stopped_on,
       action: go("Open lease", `/leases/${moved.lease_id}`),
+    })),
+    ...(today.payout_banks ?? []).map((bank) => ({
+      key: `payout-bank:${bank.bank_account_id}`, what: "Payout bank doesn't match",
+      line: `${bank.bank_account} · ${payoutBankLine(bank)}`, due: on,
+      action: go("Open bank account", `/bank-accounts/${bank.bank_account_id}?tab=online`),
     })),
     ...(today.part_disputes ?? []).map((dispute) => ({
       key: `part-dispute:${dispute.payment_id}`, what: "Dispute for part of a payment",

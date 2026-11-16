@@ -392,6 +392,32 @@ describe("ReconcilePage", () => {
     expect(screen.getByRole("table", { name: "Approved" })).toBeTruthy();
   });
 
+  it("opens an operating account's Payments online tab on its own Stripe account (P-034)", async () => {
+    vi.stubGlobal("location", { ...window.location, search: "?tab=online" });
+    const fetch = server();
+    const stripe = {
+      bank_account_id: "b1", bank_account: "Operating trust account", bank_last4: "1111", connected: true,
+      account_ends: "a1b2", charges_enabled: true, payouts_enabled: true, details_submitted: true,
+      requirements_due: [], payout_last4: "9999", payout_source: "stripe", payout_ok: false, using: false,
+      why_not: "payout bank doesn't match", connected_at: null, connected_by: null,
+    };
+    fetch.mockImplementation(async (path: string, init?: RequestInit) =>
+      path === "/api/payments/connect/banks/b1"
+        ? new Response(JSON.stringify(stripe))
+        : path === "/api/reconcile" ? new Response(JSON.stringify(BANKS))
+        : new Response(JSON.stringify(init?.method === "POST" ? {} : SHEET)));
+    render(<ReconcilePage me={{ ...ME, roles: ["admin"] }} id="b1" />);
+    expect((await screen.findByRole("tab", { name: "Payments online" })).getAttribute("aria-selected")).toBe("true");
+    expect((await screen.findByTestId("payout-bank")).textContent).toContain("Stripe pays out to an account ending in 9999");
+    expect(screen.getByRole("button", { name: "Continue setup" })).toBeTruthy();
+    cleanup();
+    vi.stubGlobal("location", { ...window.location, search: "" });
+    server();
+    render(<ReconcilePage me={ME} id="b2" />);
+    await screen.findByRole("tab", { name: "Transactions" });
+    expect(screen.queryByRole("tab", { name: "Payments online" })).toBeNull();
+  });
+
   it("reads the worksheet at another day, and an account with nothing yet", async () => {
     const fetch = server();
     render(<ReconcilePage me={ME} id="b1" />);

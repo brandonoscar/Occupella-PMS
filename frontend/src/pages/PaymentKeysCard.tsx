@@ -6,6 +6,7 @@ import { Field } from "../components/Field";
 import { Form } from "../components/Form";
 import { Notice } from "../components/Notice";
 import { RowMenu } from "../components/RowMenu";
+import { Select } from "../components/Select";
 import { Said } from "../components/Said";
 import { Card } from "../components/Shell";
 import { SidePanel } from "../components/SidePanel";
@@ -28,6 +29,10 @@ export type PaymentKeys = {
   stripe_says: string[];
   can_keep: boolean;
   may_change: boolean;
+  // The company's operating trust accounts, and the one its keys pay out to: only that one's
+  // payments go through them (docs/edge-cases.md P-034).
+  banks?: { id: string; name: string }[];
+  pays_out_to?: string | null;
 };
 
 // What the company's payments go through now, in a line.
@@ -105,6 +110,11 @@ export function PaymentKeysCard() {
           <textarea readOnly aria-label="Webhook events to send" rows={keys.webhook_events.length}
             value={keys.webhook_events.join("\n")}
             className="mt-1 w-full rounded-sm border border-line-strong bg-sunken px-2 py-1.5 text-sm text-ink" />
+          {(keys.banks ?? []).length > 1
+            && (keys.using === "own" || (keys.using === "server" && keys.server_partner !== "fake")) && (
+            <PaysOutTo key={keys.pays_out_to ?? ""} keys={keys} save={(id) =>
+              record(`${PAYMENT_KEYS}/bank`, { bank_account_id: id }, () => "Saved where your Stripe keys pay out.")} />
+          )}
           {!keys.can_keep && <Notice tone="info">This server can't keep keys. Ask whoever runs it to set PMS_DATA_KEY.</Notice>}
           {keys.may_change && keys.can_keep && (
             <div className="mt-3">
@@ -125,6 +135,34 @@ export function PaymentKeysCard() {
         </>
       )}
     </Card>
+  );
+}
+
+// With several operating trust accounts, one Stripe account pays out to one of them: an admin
+// says which (from the Stripe dashboard), and only its payments go through the keys; the others
+// take none online but through a Stripe account connected for each.
+function PaysOutTo({ keys, save }: { keys: PaymentKeys; save: (id: string) => unknown }) {
+  const [chosen, setChosen] = useState(keys.pays_out_to ?? "");
+  const named = keys.banks?.find((bank) => bank.id === keys.pays_out_to);
+  return (
+    <div className="mt-3 flex flex-col gap-2">
+      <p className="text-base" data-testid="keys-pay-out-to">
+        {named
+          ? `Your Stripe keys take the payments of ${named.name} only.`
+          : "Your Stripe keys take no payments until you say which trust account Stripe pays out to."}
+      </p>
+      {keys.may_change && (
+        <div className="flex flex-wrap items-end gap-2">
+          <Select label="Stripe pays out to" id="keys-bank" value={chosen} onChange={(e) => setChosen(e.target.value)}>
+            <option value="" disabled>Choose a trust account</option>
+            {(keys.banks ?? []).map((bank) => <option key={bank.id} value={bank.id}>{bank.name}</option>)}
+          </Select>
+          <Button variant="secondary" disabled={!chosen || chosen === keys.pays_out_to} onClick={() => save(chosen)}>
+            Save payout account
+          </Button>
+        </div>
+      )}
+    </div>
   );
 }
 

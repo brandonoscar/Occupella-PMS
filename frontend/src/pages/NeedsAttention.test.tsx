@@ -195,6 +195,37 @@ describe("Dashboard", () => {
     )).toBeTruthy();
   });
 
+  it("tells an admin each trust account whose Stripe account pays out elsewhere (P-169)", async () => {
+    server({
+      ...QUIET,
+      payout_banks: [
+        { bank_account_id: "b9", bank_account: "LLC two trust", standing: "doesn't match", payout_last4: "9999",
+          bank_last4: "1111" },
+        { bank_account_id: "b8", bank_account: "LLC three trust", standing: "unknown", payout_last4: null,
+          bank_last4: null },
+        { bank_account_id: "b7", bank_account: "LLC four trust", standing: "unknown", payout_last4: null,
+          bank_last4: "2222" },
+      ],
+    });
+    render(<DashboardPage me={ME} />);
+    const items = within(await list()).getAllByRole("listitem");
+    expect(items.map((item) => [item.getAttribute("aria-label"), within(item).getByRole("link").getAttribute("href")]))
+      .toEqual([
+        ["Payout bank doesn't match", "/bank-accounts/b9?tab=online"],
+        ["Payout bank doesn't match", "/bank-accounts/b8?tab=online"],
+        ["Payout bank doesn't match", "/bank-accounts/b7?tab=online"],
+      ]);
+    expect(screen.getByText(
+      "LLC two trust · Stripe pays out to ••••9999, not this trust account (••••1111): no payments online until it does",
+    )).toBeTruthy();
+    expect(screen.getByText(
+      "LLC three trust · Record this trust account's last four: no payments online until Stripe is known to pay out to it",
+    )).toBeTruthy();
+    expect(screen.getByText(
+      "LLC four trust · Stripe hasn't said where it pays out: confirm it from your Stripe dashboard before payments go online",
+    )).toBeTruthy();
+  });
+
   it("Send reminder shows who gets it, their emails, the count and who is left out, then sends", async () => {
     const calls = server({ ...QUIET, late_rent: [LATE] }, 200, {
       "GET /api/emails/rent-reminders/l1": REMINDER,

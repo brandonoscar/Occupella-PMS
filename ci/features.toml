@@ -1457,11 +1457,12 @@ browser = [
 
 [[feature]]
 id = "payment-keys"
-statement = "A company's own Stripe keys (migration 20261104000800; the founder's review of 11/03, item 4, and his call of 11/04): an admin enters the secret key and the webhook's signing secret in Company setup; the server seals each under its PMS_DATA_KEY and only ever shows the secret key's last four and whether it is a test or a live key. The company's payments then go through its own Stripe account and its webhook reports to an address of its own, which records only its payments and still takes reports signed with keys it used before; removed, the server's partner (PMS_PAYMENTS) holds again. Keys that don't open on this server take no payment and never fall back. Staff who aren't admins see them and change nothing."
+statement = "A company's own Stripe keys (migration 20261104000800; the founder's review of 11/03, item 4, and his call of 11/04): an admin enters the secret key and the webhook's signing secret in Company setup; the server seals each under its PMS_DATA_KEY and only ever shows the secret key's last four and whether it is a test or a live key. The company's payments then go through its own Stripe account and its webhook reports to an address of its own, which records only its payments and still takes reports signed with keys it used before; removed, the server's partner (PMS_PAYMENTS) holds again. Keys that don't open on this server take no payment and never fall back. Staff who aren't admins see them and change nothing. With several operating trust bank accounts an admin says which one Stripe pays out to, and only its payments go through the keys (migration 20261116000600, docs/edge-cases.md P-034)."
 operations = [
   "GET /api/payments/keys",
   "POST /api/payments/keys",
   "POST /api/payments/keys/remove",
+  "POST /api/payments/keys/bank",
 ]
 browser = [
   "features.spec.ts › an admin enters the company's own Stripe keys in Company setup: only the last four show, and removing them goes back to the server's partner",
@@ -1469,12 +1470,15 @@ browser = [
 
 [[feature]]
 id = "stripe-connect"
-statement = "Stripe Connect for the hosted product (docs/adr/0014-stripe-connect.md, migration 20261114000100): an admin connects the company's own Stripe account from Company setup through Stripe's hosted onboarding (the fake Connect platform's page in development and CI), with no key pasted, and sees whether it takes payments and pays out and what Stripe still needs; once it takes charges, tenants pay by bank or card and owners add money by either through it, each a direct charge carrying Occupella's fee (a server setting, never below what a payment costs the platform); Stripe's fee and Occupella's leave trust from the company's fee account, never an owner's; staff choose who pays the card fee (the tenant only by credit card, capped at 3% or the state's cap, never where the state bans a surcharge and never on autopay); a tenant's autopay saves a card or a bank account; a card dispute is recorded as a return with its fee from the company, and one the company wins puts the payment back; the admin disconnects it."
+statement = "Stripe Connect for the hosted product (docs/adr/0014-stripe-connect.md, migrations 20261114000100 and 20261116000600): an admin connects a Stripe account of the company's own for each operating trust bank account, from that account's page (Payments online; Company setup lists each), its own last four on file, through Stripe's hosted onboarding (the fake Connect platform's page in development and CI), with no key pasted, and sees whether it takes payments and pays out and what Stripe still needs; while Stripe pays out to another bank account than the trust account (as Stripe says, or as an admin confirms from the Stripe dashboard where Stripe shows the platform nothing), or that isn't known, it takes no payment online and the page, Company setup and an admin's Dashboard say so (P-169); once it takes charges and pays out there, tenants pay by bank or card and owners add money by either through the Stripe account of the trust account their money goes to (P-034), each a direct charge carrying Occupella's fee (a server setting, never below what a payment costs the platform); Stripe's fee and Occupella's leave trust from the company's fee account, never an owner's; staff choose who pays the card fee (the tenant only by credit card, capped at 3% or the state's cap, never where the state bans a surcharge and never on autopay); a tenant's autopay saves a card or a bank account; a card dispute is recorded as a return with its fee from the company, and one the company wins puts the payment back; the admin disconnects it."
 operations = [
   "GET /api/payments/connect",
-  "POST /api/payments/connect/start",
-  "POST /api/payments/connect/refresh",
-  "POST /api/payments/connect/disconnect",
+  "GET /api/payments/connect/banks/{bank_id}",
+  "POST /api/payments/connect/banks/{bank_id}/start",
+  "POST /api/payments/connect/banks/{bank_id}/refresh",
+  "POST /api/payments/connect/banks/{bank_id}/last-four",
+  "POST /api/payments/connect/banks/{bank_id}/payout-bank",
+  "POST /api/payments/connect/banks/{bank_id}/disconnect",
   "POST /api/payments/connect/card-fees",
   "GET /api/payments/connect/leases/{lease_id}",
   "POST /api/payments/connect/leases/{lease_id}/checkout",
@@ -1489,7 +1493,7 @@ operations = [
   "POST /api/payments/connect/fake/autopay/{autopay_id}",
 ]
 browser = [
-  "features.spec.ts › an admin connects the company's Stripe account through Stripe Connect; a tenant pays by card, the card fee on top, and a dispute the company wins puts it back; autopay saves a card; an owner adds money by card; the admin disconnects",
+  "features.spec.ts › an admin connects the trust account's own Stripe account through Stripe Connect, payments waiting while Stripe pays out elsewhere; a tenant pays by card, the card fee on top, and a dispute the company wins puts it back; autopay saves a card; an owner adds money by card; the admin disconnects",
 ]
 
 [[feature]]

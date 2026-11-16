@@ -6772,6 +6772,26 @@ test("an admin enters the company's own Stripe keys in Company setup: only the l
   await expect(card.getByText("Test", { exact: true })).toBeVisible();
   await expect(page.locator("body")).not.toContainText(secretKey);
 
+  // A second property LLC's operating trust account: one Stripe account pays out to one, so the
+  // admin says which the keys pay out to, and only its payments go through them (P-034).
+  await section(page, "Banking");
+  await page.getByRole("button", { name: "Add bank account" }).click();
+  const adding = page.getByRole("dialog", { name: "Add bank account" });
+  await adding.getByLabel("Holds").selectOption({ label: "Operating: rent and owners' money" });
+  await adding.getByLabel("Bank account name").fill("LLC two trust account");
+  await adding.getByRole("button", { name: "Add bank account" }).click();
+  await expect(page.getByRole("heading", { level: 1, name: "LLC two trust account" })).toBeVisible();
+  await settings(page, "Company setup");
+  const keys = part(page, "Stripe keys");
+  await expect(keys.getByTestId("keys-pay-out-to")).toHaveText(
+    "Your Stripe keys take no payments until you say which trust account Stripe pays out to.",
+  );
+  await keys.getByLabel("Stripe pays out to").selectOption({ label: "Demo operating trust account" });
+  await keys.getByRole("button", { name: "Save payout account" }).click();
+  await expect(keys.getByTestId("keys-pay-out-to")).toHaveText(
+    "Your Stripe keys take the payments of Demo operating trust account only.",
+  );
+
   await card.getByRole("button", { name: "Actions for Stripe keys" }).click();
   await page.getByRole("menuitem", { name: "Remove keys" }).click();
   await page.getByRole("alertdialog").getByRole("button", { name: "Remove keys" }).click();
@@ -6779,7 +6799,7 @@ test("an admin enters the company's own Stripe keys in Company setup: only the l
 });
 
 
-test("an admin connects the company's Stripe account through Stripe Connect; a tenant pays by card, the card fee on top, and a dispute the company wins puts it back; autopay saves a card; an owner adds money by card; the admin disconnects", async ({
+test("an admin connects the trust account's own Stripe account through Stripe Connect, payments waiting while Stripe pays out elsewhere; a tenant pays by card, the card fee on top, and a dispute the company wins puts it back; autopay saves a card; an owner adds money by card; the admin disconnects", async ({
   browser,
   page,
 }) => {
@@ -6796,21 +6816,50 @@ test("an admin connects the company's Stripe account through Stripe Connect; a t
   await choices.getByRole("button", { name: "Save" }).click();
   await expect(choices).toHaveCount(0);
   const card = part(page, "Stripe Connect");
-  await expect(card.getByTestId("connect-status")).toHaveText(
-    "Not connected. Connect your Stripe account to take rent by bank and card.",
+  const accounts = card.getByRole("list", { name: "Stripe accounts" });
+  await expect(accounts.getByTestId("connect-status")).toHaveText(
+    "Not connected. Connect a Stripe account to take this account's rent by bank and card.",
   );
   await expect(card.getByTestId("connect-fees")).toContainText("bank $0.50, card $0.50 a payment");
-  await card.getByRole("button", { name: "Connect Stripe" }).click();
+  // Each operating trust account connects its own Stripe account, from its own page (P-034),
+  // once its own last four is on file: payments go online only while Stripe pays out to it.
+  await accounts.getByRole("link", { name: "Demo operating trust account" }).click();
+  await expect(page.getByRole("tab", { name: "Payments online" })).toHaveAttribute("aria-selected", "true");
+  const stripe = part(page, "Stripe account");
+  await stripe.getByLabel("This trust account's last four").fill("4321");
+  await stripe.getByRole("button", { name: "Save last four" }).click();
+  await expect(stripe.getByRole("button", { name: "Save last four" })).toBeDisabled();
+  await stripe.getByRole("button", { name: "Connect Stripe" }).click();
   await expect(page.getByRole("heading", { name: "Test Stripe Connect" })).toBeVisible();
   await page.getByRole("button", { name: "Leave the bank account for later" }).click();
-  await page.getByRole("link", { name: "Back to Company setup" }).click();
-  await expect(part(page, "Stripe Connect").getByTestId("connect-requirements")).toHaveText(
-    "Stripe still needs: external_account.",
+  await page.getByRole("link", { name: "Back to Demo operating trust account" }).click();
+  const wanting = part(page, "Stripe account");
+  await expect(wanting.getByText("Stripe still needs: external_account.")).toBeVisible();
+  // Stripe showed the platform nowhere it pays out: the admin reads it from the Stripe dashboard
+  // and confirms it, and it is another bank account: no payments online, said in plain words
+  // here, in Company setup and on an admin's Dashboard (P-169).
+  await expect(wanting.getByTestId("payout-bank")).toContainText("Stripe hasn't shown where it pays out.");
+  await wanting.getByLabel("Payout bank's last four, from your Stripe dashboard").fill("9999");
+  await wanting.getByRole("button", { name: "Confirm payout bank" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Confirm payout bank" }).click();
+  await expect(part(page, "Stripe account").getByTestId("payout-bank")).toContainText(
+    "Stripe pays out to an account ending in 9999, not this trust account (ending in 4321).",
   );
-  await part(page, "Stripe Connect").getByRole("button", { name: "Continue setup" }).click();
+  await section(page, "Dashboard");
+  await expect(attention(page, "Payout bank doesn't match")).toContainText(
+    "Demo operating trust account · Stripe pays out to ••••9999, not this trust account (••••4321)",
+  );
+  await attention(page, "Payout bank doesn't match").getByRole("link", { name: "Open bank account" }).click();
+  // Onboarding finished, Stripe says it pays out to the trust account, and Stripe's word holds:
+  // payments go through it.
+  await part(page, "Stripe account").getByRole("button", { name: "Continue setup" }).click();
+  await page.getByLabel(/Pays out to the bank account ending in/).fill("4321");
   await page.getByRole("button", { name: "Finish onboarding" }).click();
   await expect(page.getByTestId("fake-onboarding")).toContainText("Finished");
-  await page.getByRole("link", { name: "Back to Company setup" }).click();
+  await page.getByRole("link", { name: "Back to Demo operating trust account" }).click();
+  await expect(part(page, "Stripe account").getByTestId("bank-connect-status")).toContainText("Payments go through it.");
+  await expectAccessible(page);
+  await settings(page, "Company setup");
   const connected = part(page, "Stripe Connect");
   await expect(connected.getByTestId("connect-status")).toContainText("Payments go through it.");
   // Tenants pay the card fee where their state allows it.
@@ -6867,13 +6916,15 @@ test("an admin connects the company's Stripe account through Stripe Connect; a t
   await expect(owner.getByText("Paid", { exact: true })).toBeVisible();
   await owner.close();
 
-  // The admin disconnects the account: payments go back to the server's partner.
+  // The admin disconnects the trust account's Stripe account, from its page: payments go back
+  // to the server's partner.
   await page.reload();
-  const again = part(page, "Stripe Connect");
+  await part(page, "Stripe Connect").getByRole("link", { name: "Demo operating trust account" }).click();
+  const again = part(page, "Stripe account");
   await again.getByRole("button", { name: "Disconnect" }).click();
   await page.getByRole("alertdialog").getByRole("button", { name: "Disconnect" }).click();
-  await expect(part(page, "Stripe Connect").getByTestId("connect-status")).toHaveText(
-    "Not connected. Connect your Stripe account to take rent by bank and card.",
+  await expect(part(page, "Stripe account").getByTestId("bank-connect-status")).toHaveText(
+    "Not connected. Connect a Stripe account to take this account's rent by bank and card.",
   );
 });
 

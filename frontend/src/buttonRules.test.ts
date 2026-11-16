@@ -77,7 +77,7 @@ const KEEP: [string, string, Why][] = [
   ["pages/CalendarCard.tsx", '{standing ? "Make a new link"', "shown once"],
   ["pages/ChartOfAccountsPage.tsx", "Save who keeps it", "money"],
   ["pages/CompanyFeesForm.tsx", "Take out company fees", "money"],
-  ["pages/ConnectCard.tsx", '{view.connected ? "Continue setup" : "Connect Stripe"}', "more than said"],
+  ["pages/StripeAccountCard.tsx", '{bank.connected ? "Continue setup" : "Connect Stripe"}', "more than said"],
   ["pages/DepositInterestForm.tsx", "Pay interest", "money"],
   ["pages/DocumentsPage.tsx", "Upload", "who sees"],
   ["pages/DraftLeaseForm.tsx", "Send for signing", "sends"],

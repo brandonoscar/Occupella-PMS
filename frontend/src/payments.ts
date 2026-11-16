@@ -11,9 +11,11 @@ export type OnlinePayment = {
   tenant_fee: string;
   status: OnlineStatus;
 };
-// Why a tenant or owner can't pay online now: the company takes no payment online ("off"), or the
-// lease is on a payment hold ("paused"). The portal says it in its own words.
-export type WhyNot = "off" | "paused";
+// Why a tenant or owner can't pay online now: the company takes no payment online ("off"), the
+// lease is on a payment hold ("paused"), no Stripe account takes the payments of the trust bank
+// account its money goes to, or Stripe pays out to another bank account (docs/edge-cases.md
+// P-034, P-169). The portal says it in its own words: all but "paused" read as off.
+export type WhyNot = "off" | "paused" | "no stripe account" | "payout bank doesn't match";
 // The company's own words on how to pay it (Company setup, How to pay us), or what to do without.
 export const PAUSED = "Online payments are paused for this lease. Contact your property manager.";
 export const NO_HOW_TO_PAY = "Contact your property manager to pay.";
@@ -148,6 +150,8 @@ export type OwnerAccount = {
   reserve: string;
   // What brings the account back up to its reserve: "0.00" when it holds that much.
   short: string;
+  // Why money can't go into it online now (its trust bank account takes none), or null.
+  why_not?: WhyNot | null;
 };
 export type OwnerPayment = { id: string; started_at: string; property: string; amount: string; status: OnlineStatus };
 export type OwnerPayView = {

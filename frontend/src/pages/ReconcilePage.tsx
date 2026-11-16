@@ -22,6 +22,7 @@ import { SidePanel } from "../components/SidePanel";
 import { CompanyFeesForm } from "./CompanyFeesForm";
 import { BreakdownTab, DepositsTab, RegisterTab } from "./BankAccountTabs";
 import { PayoutsTab } from "./PayoutFiles";
+import { StripeAccountCard } from "./StripeAccountCard";
 import { Tabs } from "../components/Tabs";
 import type { BankBooks, BillSuggestion, OpenItem, OpenLine, OpenTransfer, StatementPreview, StatementRow, Worksheet } from "../reconcile";
 import { previewQuestion, suggestionQuestion } from "../reconcile";
@@ -204,7 +205,8 @@ const KIND: Record<BankBooks["kind"], string> = {
   security_deposit: "Security deposits",
 };
 
-type AccountTab = "transactions" | "deposits" | "reconciliations" | "breakdown" | "statements" | "payouts";
+type AccountTab =
+  | "transactions" | "deposits" | "reconciliations" | "breakdown" | "statements" | "payouts" | "online";
 const ACCOUNT_TABS: { value: AccountTab; label: string }[] = [
   { value: "transactions", label: "Transactions" },
   { value: "deposits", label: "Deposits" },
@@ -213,6 +215,15 @@ const ACCOUNT_TABS: { value: AccountTab; label: string }[] = [
   { value: "statements", label: "Statements" },
   { value: "payouts", label: "Payouts" },
 ];
+// An operating trust account's own Stripe account, which its tenants and owners pay online
+// through (docs/edge-cases.md P-034, P-169); a security deposit account takes no payment online.
+const ONLINE_TAB: { value: AccountTab; label: string } = { value: "online", label: "Payments online" };
+
+// The tab a link opens on: ?tab=online, or back from Stripe's onboarding (?connect=...).
+function askedTab(): AccountTab | null {
+  const query = new URLSearchParams(window.location.search);
+  return query.get("tab") === "online" || query.has("connect") ? "online" : null;
+}
 
 // A trust bank account's own page (ADR 0006): Transactions (its register), Reconciliations (its
 // month-end: match the statements' lines to the transfers in the books, and once the books lack
@@ -222,7 +233,7 @@ const ACCOUNT_TABS: { value: AccountTab; label: string }[] = [
 // no money.
 export function ReconcilePage({ me, id }: { me: Me; id: string }) {
   const [banks, setBanks] = useState<BankBooks[] | null>(null);
-  const [tab, setTab] = useState<AccountTab | null>(null);
+  const [tab, setTab] = useState<AccountTab | null>(askedTab);
   const [through, setThrough] = useState("");
   // The worksheet, with the trust bank account it was read for.
   const [read, setRead] = useState<{ bank: string; sheet: Worksheet } | null>(null);
@@ -269,7 +280,9 @@ export function ReconcilePage({ me, id }: { me: Me; id: string }) {
           </p>
           <Notice tone="error">{error}</Notice>
           <div>
-            <Tabs label="Trust bank account" tabs={ACCOUNT_TABS} value={shown} onChange={setTab} />
+            <Tabs label="Trust bank account"
+              tabs={bank.kind === "operating" ? [...ACCOUNT_TABS, ONLINE_TAB] : ACCOUNT_TABS}
+              value={shown} onChange={setTab} />
             {shown === "transactions" && <RegisterTab bankId={bank.id} />}
             {shown === "deposits" && <DepositsTab bankId={bank.id} />}
             {shown === "reconciliations" && (
@@ -284,6 +297,9 @@ export function ReconcilePage({ me, id }: { me: Me; id: string }) {
             )}
             {shown === "breakdown" && <BreakdownTab bankId={bank.id} />}
             {shown === "payouts" && <PayoutsTab bankId={bank.id} />}
+            {shown === "online" && bank.kind === "operating" && (
+              <StripeAccountCard bankId={bank.id} mayChange={me.roles?.includes("admin") ?? false} />
+            )}
             {shown === "statements" && <StatementsCard bank={bank} refresh={refresh} />}
           </div>
         </>
