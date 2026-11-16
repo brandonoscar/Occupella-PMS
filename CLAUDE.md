@@ -1131,7 +1131,10 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   `PMS_STRIPE_WEBHOOK_SECRET`, serving only a server that holds one company, as they are one
   account paying out to one trust account; "fake" for development and CI, whose own page
   `/pay/fake#<id>` says what the bank did; none by default; `pms.payments.Resolver` picks per
-  company),
+  company and trust bank account, `for_bank`: keys, the company's or the server's, are one Stripe
+  account paying out to one bank account, so with several operating accounts they take only the
+  payments of the one an admin chose in Company setup, `trust_payment_key_banks`, migration
+  20261116000600, P-034; the others none, "no stripe account"),
   by bank (ACH) only for now; the PMS never sees an account number. A company turns it on in
   Company setup and chooses who pays the partner's fee on a bank payment
   (`trust_payment_settings`: append-only, the latest holding, naming who; the company, from its
@@ -1189,12 +1192,25 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   `src/pms/api/connect.py`, `src/pms/api/disputes.py`): on a server with a platform (`PMS_CONNECT`:
   "stripe" with `PMS_STRIPE_CONNECT_SECRET_KEY` and `PMS_STRIPE_CONNECT_WEBHOOK_SECRET` from the
   environment, never stored; "fake" for development and CI, refused over https; none by default) an
-  admin connects the company's own Stripe account from Company setup (Connect Stripe: a Standard
-  account by its controller properties, then Stripe's hosted onboarding, back to Company setup,
-  which asks Stripe where it stands; `trust_connected_accounts`, the latest holding, a row with none
-  disconnecting it, an account one company's; `trust_connected_account_states`, the latest by
-  Stripe's time). Once Stripe says it takes charges its payments go through it
-  (`connect.ConnectResolver`; else the company's own keys or the server's partner, as before): a
+  admin connects a Stripe account of the company's own for each operating trust bank account
+  (migration 20261116000600, the founder, 2026-11-15, P-034), from that account's page (Payments
+  online; Company setup lists each), Connect Stripe: a Standard account by its controller
+  properties, then Stripe's hosted onboarding, back to the bank account's page, which asks Stripe
+  where it stands; `trust_connected_accounts`, the latest of each bank account holding, a row with
+  none disconnecting it, an account one company's and one bank account's, ever (a company's one
+  account from before was attached to its oldest operating account);
+  `trust_connected_account_states`, the latest by Stripe's time. A payment (a tenant's, an
+  autopay's, an owner's, a refund's) goes through the Stripe account of the trust bank account its
+  money goes to (the lease's property's owners', the owner's account's), never another's (the
+  trigger on `trust_connected_payments`, which names the bank account), and only while Stripe pays
+  out to it (P-169): the payout bank's last four, as Stripe shows it (`external_accounts`; NOT
+  VERIFIED a platform sees a Standard account's) or, where it never does, as an admin confirms it
+  from the Stripe dashboard (`trust_connected_payout_banks`), against the trust account's own,
+  kept on its page (`trust_bank_last_fours`; `trust_connected_payout_ok`), asked again on refresh,
+  `account.updated` and each night; while they differ or either is unknown its payments take none
+  ("payout bank doesn't match"), its page and Company setup say so and an admin's Dashboard lists it
+  (`payout_banks`). Once Stripe says it takes charges and pays out there its payments go through it
+  (`connect.ConnectResolver`; else the keys or the server's partner that pay out to it): a
   tenant pays by bank or card, an owner adds money by either, an autopay saves either, each a
   direct charge on the company's account (`Stripe-Account`) with Occupella's fee as its application
   fee (`platform_fee` on the payment; `PMS_CONNECT_FEE_ACH`, `PMS_CONNECT_FEE_CARD`:
