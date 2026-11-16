@@ -136,7 +136,8 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   sign-ins in 15 minutes is refused (429, Retry-After) whatever email it tries, and an address asks
   for at most 10 password resets an hour (`src/pms/api/throttle.py`, counted per process; an IPv6
   address counts as its whole /64, and a request from a proxy not in `PMS_TRUSTED_PROXIES` is
-  logged once per proxy, U-032, H-067). No
+  logged once per proxy and shown to admins on the Dashboard while heard from in the last hour,
+  `throttle.ProxiesSeen`, in the process's memory; U-032, H-067). No
   request sends more than 10 MB (`app.MAX_BODY`, 413, counted as it streams too): a 5 MB file as
   base64 fits. A comma in an amount from a file only separates thousands (`statements.read_amount`:
   "1234,56" is refused, never 123,456.00; a bank CSV whose amounts are all positive reads each
@@ -151,7 +152,20 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   minutes, updated in place and never audited, like `trust_login_secrets`). Accepting
   sets an argon2id password (and for staff an authenticator, TOTP); a new invite resets a
   password. Staff invite from the person's own page (staff from the staff page) and disable a
-  login from Settings, Logins, for good: its sessions end and it takes no new invite. `trust_login_secrets` is never audited.
+  login from Settings, Logins: its sessions end. An admin brings one back there (Enable, saying
+  why: `trust_login_enablings`, migration 20261116000500, U-010): its sessions stay ended, an
+  invite made before never opens and its old password signs in no more (`trust_login_in_use`:
+  a password accepted since, or a host's link), so it takes a new invite. An invite to a login
+  in use is only emailed or handed to the host, never returned (`InviteLink.url` none,
+  `sent_to`; with no email, refused in words; U-014), and accepting one emails its person
+  `password_changed`. Inviting again a staff member who signs in takes a second admin: the
+  first asks (`trust_staff_invite_requests`, 202), another approves once within seven days on
+  Logins or from the Dashboard's note (`trust_staff_invite_approvals`,
+  `src/pms/api/staff_invites.py`), and the invite, made then, names the approval
+  (`trust_invites.approval_id`, the database's check; the command line names nobody; U-015). A
+  tenant that is a company signs in with several logins, each its own email and invite
+  (`another`, from the tenant's Portal card), each seeing its leases; owners and staff keep one.
+  The AI role reads none of these. `trust_login_secrets` is never audited.
   Since migration 20261106000200 (the founder's scope of 2026-10-22) an owner or a tenant turns
   two-step sign-in on from their Profile (`src/pms/api/two_step.py`, `pages/TwoStepCard.tsx`): an
   authenticator of their own, on once its first code proves it, which ends their other sessions;
@@ -264,7 +278,11 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   emailed what failed (`email.write_admin_alert`, `trust_admin_alerts`, once per admin, kind and
   day; the AI role never reads them; q149): its nightly run (`nightly.run_all`, after logging it)
   or an email given up on after its fifth failed attempt (`email.deliver_pending`; an alert's own
-  email aside). No setting turns those off; nothing is written while the server sends no email.
+  email aside), or no good backup in 26 hours (`backup_failing`, by the nightly run; H-031:
+  `scripts/backup-daily.sh` records each run for every company in `trust_backup_runs` over psql
+  as the owner it dumps with, migration 20261116000510, `src/pms/backups.py`; a server that
+  records none says nothing; the Dashboard's For admins says so too). No setting turns those
+  off; nothing is written while the server sends no email.
   Who looks, where the logs are and how to restore: `docs/support.md`.
 - The portal (`frontend/`): React 19, Vite and Tailwind v4, following Occupella's `DESIGN.md`
   and looking like Occupella's app (founder, 2026-10-14): its light theme, a full-height
@@ -385,7 +403,8 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   owner's properties (`?owner=`), by `src/pms/api/reports.py`, the general ledger and trial
   balance by each account's property, migration 0101; and Export), and Settings at `/settings`: staff roles and signers at `/settings/staff`
   (`src/pms/api/staff.py`; an admin invites a staff member from their row), logins at
-  `/settings/logins` (read only, by status; Disable in a row's menu), the company at
+  `/settings/logins` (by status; Disable, or an admin's Enable, in a row's menu; staff invites
+  waiting for a second admin), the company at
   `/settings/setup` (`src/pms/api/company.py`: its name, address, logo and the fees new
   properties start with), the chart of accounts at `/settings/accounts` (below). The books'
   setup (`src/pms/api/setup.py`: plain inserts and the database's own write paths, nothing that

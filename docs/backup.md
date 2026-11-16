@@ -69,7 +69,12 @@ here: NOT VERIFIED.
 `PMS_BACKUP_AT` (07:00 UTC unless `.env` says), into `PMS_BACKUP_DIR` (`./backups`) as
 `pms-YYYY-MM-DD.dump`, readable by root only. It keeps the 35 days and each month's first below
 and removes the rest, and tries a failed dump again an hour later (`docker compose -f
-compose.selfhost.yaml logs backup` shows each). The dumps sit on the database's server, so they
+compose.selfhost.yaml logs backup` shows each). Each dump's result, made or failed, is recorded for
+every company in `trust_backup_runs` (over psql, as the owner role it dumps with; migration
+20261116000510): once none good is newer than 26 hours, each admin's Dashboard says so and, while
+the server sends email, each admin is emailed once a day (docs/support.md; docs/edge-cases.md
+H-031). A run that can't record its result (the database down, its password changed) says so in
+its log and goes on. The dumps sit on the database's server, so they
 are not yet a backup against losing it: copy them off as "Where" and "Encrypted at rest" say.
 `tests/tools/test_backup_daily.py` tests the script; selfhost.yml starts the service on every PR
 that touches it and every night, and restores its first dump with `scripts/backup.sh restore`.
