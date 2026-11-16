@@ -304,6 +304,11 @@ paid AS (
         UNION ALL
         SELECT r.reversal_id, -r.amount
         FROM trust_payment_reversals AS r WHERE r.charge_id = c.id
+        UNION ALL
+        -- A lease end's credit of a fee the company keeps, given back as prepaid rent (migration
+        -- 20261116000220): paid out, as trust_open_charges counts it.
+        SELECT g.transfer_id, -g.amount
+        FROM trust_company_fee_givebacks AS g WHERE g.charge_id = c.id
     ) AS m
     JOIN pgledger_transfers AS tr ON tr.id = m.transfer_id
     JOIN days AS d ON tr.event_at < d.cutoff

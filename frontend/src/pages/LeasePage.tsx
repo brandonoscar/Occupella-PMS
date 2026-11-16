@@ -32,6 +32,7 @@ import {
 import type { LeaseDetail, LeasePerson } from "../rentals";
 import { LEASE_STATUS, PORTAL, rentLabel, termLabel } from "../rentals";
 import { AssistanceCard } from "./AssistanceCard";
+import { CompanyFeesBackCard } from "./CompanyFeesBackCard";
 import { LeaseAutopayCard } from "./AutopayCards";
 import { TaxCreditLeaseCard } from "./TaxCreditCards";
 import { FilesCard } from "./FilesCard";
@@ -313,6 +314,7 @@ function Summary({ lease, record, recordDeposit, recordOwnerHeld }: {
           )}
         </Card>
       )}
+      <CompanyFeesBackCard leaseId={lease.id} version={lease} record={record} />
       {(lease.owner_held ?? []).length > 0 && (
         <Card title="Held by the owner">
           <p className="text-sm text-ink-muted">Never in trust: the owner holds it and returns it at move-out.</p>

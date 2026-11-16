@@ -105,7 +105,8 @@ def lease_memo(conn: psycopg.Connection[Any], lease_id: UUID) -> str:
 
 
 # What lease l owes: its rent and fees, less its credits, less what payments matched, plus
-# what bounced back.
+# what bounced back, plus what the company gave back as prepaid rent of a lease end's credit of a
+# fee it keeps (trust_lease_owed; migration 20261116000220).
 OWED = """
 coalesce((SELECT sum(CASE WHEN c.kind = 'credit' THEN -c.amount ELSE c.amount END)
           FROM trust_charges AS c WHERE c.lease_id = l.id), 0)
@@ -113,6 +114,8 @@ coalesce((SELECT sum(CASE WHEN c.kind = 'credit' THEN -c.amount ELSE c.amount EN
             JOIN trust_charges AS x ON x.id = p.charge_id WHERE x.lease_id = l.id), 0)
 + coalesce((SELECT sum(r.amount) FROM trust_payment_reversals AS r
             JOIN trust_charges AS x ON x.id = r.charge_id WHERE x.lease_id = l.id), 0)
++ coalesce((SELECT sum(g.amount) FROM trust_company_fee_givebacks AS g
+            WHERE g.lease_id = l.id), 0)
 """
 
 
@@ -2996,4 +2999,114 @@ def waive(session: Staff, conn: Conn, charge_id: UUID, waive: Waive) -> Waived:
     )
     return Waived(
         credit_id=credit[0], charge_id=charge_id, amount=cents(waive.amount), open=cents(left)
+    )
+
+
+# --- fees the company gives back (migration 20261116000220, docs/edge-cases.md M-153) -----------
+
+
+class FeesBack(BaseModel):
+    # What the company owes back of the fees it keeps that the lease's end credited after they
+    # were paid in full: the days after its end, given back as the tenant's prepaid rent.
+    owed: str
+    # What the company's fee accounts they were paid into hold toward it, and what the company
+    # must deposit of its own money first, its fees there taken out of trust already.
+    held: str
+    short: str
+    # What this request deposited of the company's own money (a POST only).
+    deposited: str = "0.00"
+
+
+# Each fee account a lease's fees owed back were paid into: what is owed back from it and what
+# it holds.
+FEES_BACK = """
+SELECT o.fee_account, sum(o.amount), l.balance
+FROM trust_company_fees_owed_back(%s, %s) AS o
+JOIN pgledger_accounts AS l ON l.id = o.fee_account
+GROUP BY o.fee_account, l.balance
+ORDER BY o.fee_account
+"""
+
+
+def fees_back(conn: psycopg.Connection[Any], pmc_id: UUID, lease_id: UUID) -> FeesBack:
+    rows = [
+        (str(a), Decimal(owed), Decimal(held))
+        for a, owed, held in conn.execute(FEES_BACK, (pmc_id, lease_id)).fetchall()
+    ]
+    return FeesBack(
+        owed=cents(sum((owed for _, owed, _ in rows), ZERO)),
+        held=cents(sum((min(owed, held) for _, owed, held in rows), ZERO)),
+        short=cents(sum((max(owed - held, ZERO) for _, owed, held in rows), ZERO)),
+    )
+
+
+@router.get("/leases/{lease_id}/company-fees-back")
+def company_fees_back(session: Staff, conn: Conn, lease_id: UUID) -> FeesBack:
+    """What the company owes back of the fees it keeps that the lease's end credited once they
+    were paid, and whether its fee accounts hold it. The end gives it back by itself when they
+    do; what waits is given back here."""
+    lease_of(conn, session.pmc_id, lease_id)
+    return fees_back(conn, session.pmc_id, lease_id)
+
+
+class GiveBack(BaseModel):
+    request_id: UUID
+
+
+@router.post("/leases/{lease_id}/company-fees-back", status_code=201)
+def give_back_company_fees(session: Staff, conn: Conn, lease_id: UUID, body: GiveBack) -> FeesBack:
+    """Gives back what the company owes of the fees it keeps that the lease's end credited, as
+    the tenant's prepaid rent. Where its fee account no longer holds it (its fees were taken out
+    of trust), the company's own deposit of what is short goes in first, never more. The same
+    request id again deposits nothing more."""
+    lock_lease(conn, lease_id)
+    lease_of(conn, session.pmc_id, lease_id)
+    key = f"fees back/{body.request_id}"
+    day = today(conn, session.pmc_id)
+    short = [
+        (str(account), owed - Decimal(held))
+        for account, owed, held in conn.execute(FEES_BACK, (session.pmc_id, lease_id)).fetchall()
+        if owed > held
+    ]
+    metadata = {
+        "key": key,
+        "kind": "company cover",
+        "lease_id": str(lease_id),
+        "memo": "The company's deposit to give back fees it keeps",
+    }
+    try:
+        if short:
+            bank = {
+                account: UUID(str(b))
+                for account, b in conn.execute(
+                    "SELECT ledger_account_id, bank_account_id FROM trust_ledger_accounts"
+                    " WHERE ledger_account_id = ANY(%s)",
+                    ([account for account, _ in short],),
+                ).fetchall()
+            }
+            # A retry finds its key used: what it deposited stands, and nothing more goes in.
+            post(
+                conn,
+                session.pmc_id,
+                key,
+                [(cash_of(conn, bank[account]), account, amount) for account, amount in short],
+                day,
+                metadata,
+            )
+        with conn.transaction():
+            conn.execute(
+                "SELECT trust_give_back_company_fees(%s, %s, %s)",
+                (session.pmc_id, lease_id, at(day)),
+            )
+    except psycopg.errors.CheckViolation as refused:  # a closed period, say
+        raise HTTPException(409, refusal(refused)) from None
+    deposited = conn.execute(
+        "SELECT coalesce(sum(t.amount), 0) FROM pgledger_transfers AS t"
+        " JOIN trust_ledger_accounts AS a ON a.ledger_account_id = t.to_account_id"
+        " WHERE a.pmc_id = %s AND t.metadata ->> 'key' = %s",
+        (session.pmc_id, key),
+    ).fetchone()
+    assert deposited is not None
+    return fees_back(conn, session.pmc_id, lease_id).model_copy(
+        update={"deposited": cents(Decimal(deposited[0]))}
     )

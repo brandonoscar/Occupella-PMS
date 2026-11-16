@@ -138,6 +138,9 @@ TABLES = {
     # back (migration 20261115000100): written only by trust_cover_returned_payment and
     # trust_repay_company_advance.
     "trust_company_advances": {"SELECT"},
+    # What the company gave back of a fee it keeps, a lease end's credit of it paid out as prepaid
+    # rent (migration 20261116000220): written only by trust_give_back_company_fees.
+    "trust_company_fee_givebacks": {"SELECT"},
     "trust_company_advance_repayments": {"SELECT"},
     # Refunds of payments online (migration 20261116000100): staff's request, or one the partner
     # reports, and what the partner said became of it, each an insert; the money moves only
@@ -664,6 +667,10 @@ FUNCTIONS = {
     "trust_cover_returned_payment(uuid,text,text,timestamptz)": {"trust_app"},
     "trust_repay_company_advance(uuid,text,numeric,text,timestamptz)": {"trust_app"},
     "trust_check_company_advance()": set(),
+    # What is owed back of fees the company keeps that a lease end credited, and the write path
+    # that gives it back (migration 20261116000220).
+    "trust_company_fees_owed_back(uuid,uuid)": {"trust_app"},
+    "trust_give_back_company_fees(uuid,uuid,timestamptz)": {"trust_app"},
     "trust_refuse_matching_an_advance()": set(),
     # Refunds (migration 20261116000100): a refund's check (never more than was paid, a signer
     # of the account), and the company's cover of what a refund or a part return leaves short.
@@ -1063,6 +1070,9 @@ SECURITY_DEFINER = {
     # 20261116000100), and a refund's check, which reads the signers no app role reads.
     "trust_cover_take_back(uuid,text,text,text[],numeric[],text,timestamptz)",
     "trust_check_refund()",
+    # Gives back a fee the company keeps, a lease end's credit of it, as prepaid rent, writing
+    # the record only it writes (migration 20261116000220).
+    "trust_give_back_company_fees(uuid,uuid,timestamptz)",
     # Reads the chart of accounts for the AI role through the app's helpers (codes, names today,
     # archivals, payees), returning only the chart (migration 20261106000230).
     "trust_report_chart_of_accounts(uuid)",

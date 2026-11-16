@@ -554,12 +554,15 @@ class RentRollRow(BaseModel):
 OWING = """
 SELECT c.lease_id,
        sum(CASE WHEN c.kind = 'credit' THEN -c.amount ELSE c.amount END)
-       - coalesce(sum(m.paid), 0) + coalesce(sum(m.reversed), 0) AS owed
+       - coalesce(sum(m.paid), 0) + coalesce(sum(m.reversed), 0) + coalesce(sum(m.given), 0)
+           AS owed
 FROM trust_charges AS c
 LEFT JOIN LATERAL (
     SELECT (SELECT sum(p.amount) FROM trust_charge_payments AS p WHERE p.charge_id = c.id) AS paid,
            (SELECT sum(r.amount) FROM trust_payment_reversals AS r WHERE r.charge_id = c.id)
-               AS reversed
+               AS reversed,
+           (SELECT sum(g.amount) FROM trust_company_fee_givebacks AS g WHERE g.charge_id = c.id)
+               AS given
 ) AS m ON true
 WHERE c.pmc_id = %(pmc)s AND %(show)s = 'owing'
 GROUP BY c.lease_id
@@ -785,6 +788,7 @@ LedgerKind = Literal[
     "payment",
     "bounced payment",
     "refund",
+    "fee given back",
     "memo",
 ]
 # The tenant ledger's memo lines, which change no balance: a deposit the owner holds, outside
@@ -795,7 +799,9 @@ MEMO_ITEMS = ("owner-held deposit", "owner-held deposit settled")
 class LedgerLine(BaseModel):
     on: date
     # A charge's kind (rent, a recurring charge, a late fee, an NSF fee, another fee, a credit),
-    # or a payment, or a bounced payment, or a memo that changes no balance.
+    # or a payment, or a bounced payment, or a lease end's credit of a fee the company keeps
+    # that it gave back as prepaid rent (migration 20261116000220), or a memo that changes no
+    # balance.
     kind: LedgerKind
     memo: str | None
     charged: str | None
@@ -881,6 +887,7 @@ LEDGER_WORDS = {
     "payment": "Payment",
     "bounced payment": "Bounced payment",
     "refund": "Refund",
+    "fee given back": "Fee given back as prepaid rent",
     "memo": "Memo",
 }
 
@@ -930,6 +937,8 @@ def lease_ledger(
             transfer_id, kind = next(bounces), item
         elif item in MEMO_ITEMS:
             kind = "memo"
+        elif item == "fee given back":
+            kind = item
         else:
             charge_id, kind = next(charges)
         if start is not None and on < start:

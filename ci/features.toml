@@ -1465,3 +1465,14 @@ operations = [
 browser = [
   "features.spec.ts › a tenant turns two-step sign-in on from their Profile, turns it off with a code, sets it up again and signs in with its code; an owner's Profile offers it too",
 ]
+
+[[feature]]
+id = "company-fees-back"
+statement = "When a lease ends early after its tenant paid in full a monthly fee the company keeps, the company gives back the fee's days after the end from its fee account as the tenant's prepaid rent, and the owner's rent stays whole (docs/edge-cases.md M-153). Once the company took its fees out of trust, it waits: the lease's page says what the company owes back and what it must deposit of its own money first, and staff give it back there after confirming the amount; the lease's ledger shows the fee given back."
+operations = [
+  "GET /api/rent/leases/{lease_id}/company-fees-back",
+  "POST /api/rent/leases/{lease_id}/company-fees-back",
+]
+browser = [
+  "features.spec.ts › the company gives back what it kept of a fee past a lease's early end, its own money first once its fees left trust",
+]

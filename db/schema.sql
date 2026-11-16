@@ -5782,6 +5782,55 @@ $$;
 
 
 --
+-- Name: trust_company_fees_owed_back(uuid, uuid); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.trust_company_fees_owed_back(p_pmc_id uuid, p_lease_id uuid) RETURNS TABLE(lease_id uuid, charge_id uuid, fee_account text, amount numeric)
+    LANGUAGE sql STABLE
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
+    WITH fees AS (
+        SELECT c.id, c.lease_id, sum(a.amount) AS ended,
+               coalesce((SELECT sum(k.amount) FROM trust_charge_waivers AS w
+                         JOIN trust_charges AS k ON k.id = w.credit_charge_id
+                         WHERE w.waived_charge_id = c.id), 0) AS waived,
+               c.amount
+               - coalesce((SELECT sum(cp.amount) FROM trust_charge_payments AS cp
+                           WHERE cp.charge_id = c.id), 0)
+               + coalesce((SELECT sum(r.amount) FROM trust_payment_reversals AS r
+                           WHERE r.charge_id = c.id), 0)
+               + coalesce((SELECT sum(g.amount) FROM trust_company_fee_givebacks AS g
+                           WHERE g.charge_id = c.id), 0) AS left_owing
+        FROM trust_lease_end_adjustments AS x
+        JOIN trust_charges AS a ON a.id = x.adjustment_charge_id AND a.kind = 'credit'
+        JOIN trust_charges AS c ON c.id = x.charge_id
+        WHERE x.pmc_id = p_pmc_id AND (p_lease_id IS NULL OR c.lease_id = p_lease_id)
+          AND c.kind <> 'credit' AND trust_charge_payee(c) = 'company'
+        GROUP BY c.id
+    ),
+    owed AS (
+        SELECT f.lease_id, f.id,
+               least(f.waived + f.ended - least(greatest(f.left_owing, 0), f.waived + f.ended),
+                     f.ended) AS amount
+        FROM fees AS f
+    )
+    SELECT o.lease_id, o.id,
+           (SELECT t.to_account_id
+            FROM trust_charge_payments AS cp
+            JOIN pgledger_transfers AS t ON t.id = cp.transfer_id
+            JOIN trust_ledger_accounts AS f
+                ON f.ledger_account_id = t.to_account_id AND f.kind = 'pmc_income'
+            WHERE cp.charge_id = o.id
+            ORDER BY cp.created_at DESC, t.id DESC
+            LIMIT 1),
+           o.amount
+    FROM owed AS o
+    WHERE o.amount > 0
+    ORDER BY o.lease_id, o.id
+$$;
+
+
+--
 -- Name: trust_complete_lease_offer(uuid, uuid, uuid); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -6497,6 +6546,14 @@ BEGIN
             'lease end', v_charge.id
         );
     END LOOP;
+
+    -- What it credited of a monthly fee the company keeps and was paid already in full can't
+    -- come off that fee: the company gives it back as the tenant's prepaid rent, from its fee
+    -- account, on the company's day, never off the owner's rent (migration 20261116000220,
+    -- docs/edge-cases.md M-153). One its fee account can't cover waits for staff.
+    PERFORM trust_give_back_company_fees(
+        p_pmc_id, p_lease_id, trust_pmc_day(p_pmc_id)::timestamp AT TIME ZONE 'UTC'
+    );
 END;
 $$;
 
@@ -6656,6 +6713,96 @@ BEGIN
         VALUES (NEW.pmc_id, NEW.id, trust_starting_account_code(NEW.pmc_id, NULL, NEW.id));
     END IF;
     RETURN NULL;
+END;
+$$;
+
+
+--
+-- Name: trust_give_back_company_fees(uuid, uuid, timestamp with time zone); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.trust_give_back_company_fees(p_pmc_id uuid, p_lease_id uuid, p_event_at timestamp with time zone) RETURNS numeric
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $$
+DECLARE
+    v_tenant uuid;
+    v_owed record;
+    v_fee trust_ledger_accounts;
+    v_held numeric;
+    v_prepaid text;
+    v_memo text;
+    v_n bigint;
+    v_transfer text;
+    v_given numeric := 0::numeric;
+BEGIN
+    -- Two at once of one lease wait for each other, so the second counts what the first gave.
+    PERFORM pg_advisory_xact_lock(hashtextextended('company fees given back of ' || p_lease_id, 0));
+    SELECT lt.tenant_id INTO v_tenant
+    FROM trust_lease_tenants AS lt
+    JOIN trust_tenants AS t ON t.id = lt.tenant_id
+    WHERE lt.lease_id = p_lease_id AND lt.pmc_id = p_pmc_id
+    ORDER BY EXISTS (SELECT 1 FROM trust_lease_departures AS d
+                     WHERE d.lease_id = lt.lease_id AND d.tenant_id = lt.tenant_id),
+             t.display_name COLLATE "C", t.id
+    LIMIT 1;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'trust: no lease % in PMC %', p_lease_id, p_pmc_id
+            USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+
+    FOR v_owed IN
+        SELECT o.charge_id, o.fee_account, o.amount
+        FROM trust_company_fees_owed_back(p_pmc_id, p_lease_id) AS o
+        WHERE o.fee_account IS NOT NULL
+        ORDER BY o.charge_id
+    LOOP
+        SELECT a.* INTO STRICT v_fee
+        FROM trust_ledger_accounts AS a WHERE a.ledger_account_id = v_owed.fee_account;
+        -- What the fee account holds, locked so a withdrawal of the company's fees waits.
+        SELECT l.balance INTO STRICT v_held
+        FROM pgledger_accounts AS l WHERE l.id = v_owed.fee_account
+        FOR NO KEY UPDATE;
+        IF v_held < v_owed.amount THEN
+            CONTINUE;  -- its fees were taken out of trust: it waits for the company's deposit
+        END IF;
+        SELECT a.ledger_account_id INTO v_prepaid
+        FROM trust_ledger_accounts AS a
+        WHERE a.bank_account_id = v_fee.bank_account_id AND a.kind = 'prepaid_rent'
+          AND a.tenant_id = v_tenant;
+        IF NOT FOUND THEN
+            v_prepaid := trust_open_ledger_account(
+                p_pmc_id, v_fee.bank_account_id, 'prepaid_rent', NULL, NULL, v_tenant
+            );
+        END IF;
+        SELECT coalesce(c.memo, 'Fee') INTO STRICT v_memo
+        FROM trust_charges AS c WHERE c.id = v_owed.charge_id;
+        SELECT count(*) INTO v_n
+        FROM trust_company_fee_givebacks AS g WHERE g.charge_id = v_owed.charge_id;
+        SELECT p.id INTO v_transfer
+        FROM trust_post_transfers(
+            p_pmc_id,
+            'fee given back/' || v_owed.charge_id || '/' || (v_n + 1),
+            ARRAY[(v_owed.fee_account, v_prepaid, v_owed.amount)::transfer_request],
+            p_event_at,
+            jsonb_build_object(
+                'key', 'fee given back/' || v_owed.charge_id || '/' || (v_n + 1),
+                'kind', 'company fee given back',
+                'lease_id', p_lease_id,
+                'charge_id', v_owed.charge_id,
+                'memo', v_memo || ': the days after the lease ended, given back as prepaid rent'
+            )
+        ) AS p;
+        INSERT INTO trust_company_fee_givebacks (
+            pmc_id, lease_id, charge_id, tenant_id, fee_account, prepaid_account, amount,
+            transfer_id
+        ) VALUES (
+            p_pmc_id, p_lease_id, v_owed.charge_id, v_tenant, v_owed.fee_account, v_prepaid,
+            v_owed.amount, v_transfer
+        );
+        v_given := v_given + v_owed.amount;
+    END LOOP;
+    RETURN v_given;
 END;
 $$;
 
@@ -6845,7 +6992,11 @@ CREATE FUNCTION public.trust_lease_owed(p_lease_id uuid) RETURNS numeric
                     WHERE c.lease_id = p_lease_id), 0)
         + coalesce((SELECT sum(r.amount) FROM trust_payment_reversals AS r
                     JOIN trust_charges AS c ON c.id = r.charge_id
-                    WHERE c.lease_id = p_lease_id), 0),
+                    WHERE c.lease_id = p_lease_id), 0)
+        -- A lease end's credit of a fee the company keeps that it gave back as prepaid rent
+        -- (migration 20261116000220) is paid out.
+        + coalesce((SELECT sum(g.amount) FROM trust_company_fee_givebacks AS g
+                    WHERE g.lease_id = p_lease_id), 0),
         0
     )
 $$;
@@ -7530,6 +7681,15 @@ CREATE FUNCTION public.trust_open_charges(p_pmc_id uuid, p_lease_id uuid, p_at t
                    FROM trust_payment_reversals AS r
                    JOIN pgledger_transfers AS t ON t.id = r.reversal_id
                    WHERE r.charge_id = c.id AND t.event_at < p_at
+               ), 0)
+               -- What the company gave back of a fee it keeps that a lease end credited once it
+               -- was paid (migration 20261116000220): that credit is paid out, so it takes
+               -- nothing more off the rent.
+               + coalesce((
+                   SELECT sum(g.amount)
+                   FROM trust_company_fee_givebacks AS g
+                   JOIN pgledger_transfers AS t ON t.id = g.transfer_id
+                   WHERE g.charge_id = c.id AND t.event_at < p_at
                ), 0) AS left_owing,
                EXISTS (SELECT 1 FROM trust_charge_waivers AS w
                        WHERE w.credit_charge_id = c.id) AS waiver,
@@ -10832,6 +10992,13 @@ BEGIN
                    FROM trust_payment_reversals AS r
                    JOIN pgledger_transfers AS tr ON tr.id = r.reversal_id
                    WHERE r.charge_id = c.id AND tr.event_at < v_cutoff
+               ), 0) - coalesce((
+                   -- ... and of what the company gave back of a fee it keeps, a lease end's
+                   -- credit of it paid out as prepaid rent (migration 20261116000220).
+                   SELECT sum(g.amount)
+                   FROM trust_company_fee_givebacks AS g
+                   JOIN pgledger_transfers AS tr ON tr.id = g.transfer_id
+                   WHERE g.charge_id = c.id AND tr.event_at < v_cutoff
                ), 0) AS amount
         FROM trust_charges AS c
         WHERE c.pmc_id = p_pmc_id
@@ -12244,6 +12411,13 @@ BEGIN
                    FROM trust_payment_reversals AS r
                    JOIN pgledger_transfers AS tr ON tr.id = r.reversal_id
                    WHERE r.charge_id = c.id AND tr.event_at < v_cutoff
+               ), 0) - coalesce((
+                   -- ... and of what the company gave back of a fee it keeps, a lease end's
+                   -- credit of it paid out as prepaid rent (migration 20261116000220).
+                   SELECT sum(g.amount)
+                   FROM trust_company_fee_givebacks AS g
+                   JOIN pgledger_transfers AS tr ON tr.id = g.transfer_id
+                   WHERE g.charge_id = c.id AND tr.event_at < v_cutoff
                ), 0) AS amount
         FROM trust_charges AS c
         WHERE c.pmc_id = p_pmc_id
@@ -13096,6 +13270,12 @@ BEGIN
                    JOIN trust_payment_reversals AS r ON r.charge_id = c.id
                    JOIN pgledger_transfers AS tr ON tr.id = r.reversal_id
                    WHERE c.lease_id = l.id AND tr.event_at < v_cutoff
+               ), 0.00) - coalesce((
+                   -- What the company gave back of a fee it keeps (migration 20261116000220).
+                   SELECT sum(g.amount)
+                   FROM trust_company_fee_givebacks AS g
+                   JOIN pgledger_transfers AS tr ON tr.id = g.transfer_id
+                   WHERE g.lease_id = l.id AND tr.event_at < v_cutoff
                ), 0.00) AS paid
         FROM trust_leases AS l
         WHERE l.pmc_id = p_pmc_id
@@ -13587,6 +13767,15 @@ BEGIN
         JOIN pgledger_transfers AS tr ON tr.id = r.reversal_id
         WHERE c.lease_id = p_lease_id AND tr.event_at < v_cutoff
         GROUP BY tr.id, tr.event_at, tr.metadata
+        UNION ALL
+        -- A fee the company keeps, paid in full, that a lease end credited: the company gave the
+        -- credit back as the tenant's prepaid rent (migration 20261116000220), so the credit no
+        -- longer stands on the balance; the prepaid rent pays what is owed, or goes back.
+        SELECT (tr.event_at AT TIME ZONE 'UTC')::date, 6, tr.event_at, tr.id, 'fee given back',
+               tr.metadata ->> 'memo', 0, -g.amount
+        FROM trust_company_fee_givebacks AS g
+        JOIN pgledger_transfers AS tr ON tr.id = g.transfer_id
+        WHERE g.lease_id = p_lease_id AND tr.event_at < v_cutoff
     ),
     lines AS (
         SELECT 0 AS section, NULL::date AS on_date, 0 AS step, NULL::timestamptz AS at,
@@ -17776,6 +17965,26 @@ CREATE TABLE public.trust_company_advances (
     CONSTRAINT trust_company_advances_amount_check CHECK (((amount > (0)::numeric) AND (amount = round(amount, 2)))),
     CONSTRAINT trust_company_advances_payment_key_check CHECK (((length(payment_key) >= 1) AND (length(payment_key) <= 200))),
     CONSTRAINT trust_company_advances_request_key_check CHECK (((length(request_key) >= 1) AND (length(request_key) <= 200)))
+);
+
+
+--
+-- Name: trust_company_fee_givebacks; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.trust_company_fee_givebacks (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    pmc_id uuid NOT NULL,
+    lease_id uuid NOT NULL,
+    charge_id uuid NOT NULL,
+    tenant_id uuid NOT NULL,
+    fee_account text NOT NULL,
+    prepaid_account text NOT NULL,
+    amount numeric NOT NULL,
+    transfer_id text NOT NULL,
+    recorded_by uuid,
+    created_at timestamp with time zone DEFAULT clock_timestamp() NOT NULL,
+    CONSTRAINT trust_company_fee_givebacks_amount_check CHECK (((amount > (0)::numeric) AND (amount = round(amount, 2))))
 );
 
 
@@ -22280,6 +22489,22 @@ ALTER TABLE ONLY public.trust_company_advances
 
 
 --
+-- Name: trust_company_fee_givebacks trust_company_fee_givebacks_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_company_fee_givebacks
+    ADD CONSTRAINT trust_company_fee_givebacks_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: trust_company_fee_givebacks trust_company_fee_givebacks_transfer_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_company_fee_givebacks
+    ADD CONSTRAINT trust_company_fee_givebacks_transfer_id_key UNIQUE (transfer_id);
+
+
+--
 -- Name: trust_company_profiles trust_company_profiles_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -25868,6 +26093,48 @@ CREATE INDEX trust_company_advances_request ON public.trust_company_advances USI
 
 
 --
+-- Name: trust_company_fee_givebacks_charge; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX trust_company_fee_givebacks_charge ON public.trust_company_fee_givebacks USING btree (charge_id);
+
+
+--
+-- Name: trust_company_fee_givebacks_fee_account; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX trust_company_fee_givebacks_fee_account ON public.trust_company_fee_givebacks USING btree (fee_account);
+
+
+--
+-- Name: trust_company_fee_givebacks_lease; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX trust_company_fee_givebacks_lease ON public.trust_company_fee_givebacks USING btree (pmc_id, lease_id);
+
+
+--
+-- Name: trust_company_fee_givebacks_prepaid_account; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX trust_company_fee_givebacks_prepaid_account ON public.trust_company_fee_givebacks USING btree (prepaid_account);
+
+
+--
+-- Name: trust_company_fee_givebacks_recorded_by; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX trust_company_fee_givebacks_recorded_by ON public.trust_company_fee_givebacks USING btree (pmc_id, recorded_by);
+
+
+--
+-- Name: trust_company_fee_givebacks_tenant; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX trust_company_fee_givebacks_tenant ON public.trust_company_fee_givebacks USING btree (tenant_id);
+
+
+--
 -- Name: trust_company_profiles_pmc; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -28696,6 +28963,13 @@ CREATE TRIGGER trust_append_only BEFORE DELETE OR UPDATE OR TRUNCATE ON public.t
 
 
 --
+-- Name: trust_company_fee_givebacks trust_append_only; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trust_append_only BEFORE DELETE OR UPDATE OR TRUNCATE ON public.trust_company_fee_givebacks FOR EACH STATEMENT EXECUTE FUNCTION public.trust_refuse_ledger_rewrite();
+
+
+--
 -- Name: trust_company_profiles trust_append_only; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -30541,6 +30815,13 @@ CREATE TRIGGER trust_audit AFTER INSERT OR DELETE OR UPDATE ON public.trust_comp
 --
 
 CREATE TRIGGER trust_audit AFTER INSERT OR DELETE OR UPDATE ON public.trust_company_advances FOR EACH ROW EXECUTE FUNCTION public.trust_audit();
+
+
+--
+-- Name: trust_company_fee_givebacks trust_audit; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trust_audit AFTER INSERT OR DELETE OR UPDATE ON public.trust_company_fee_givebacks FOR EACH ROW EXECUTE FUNCTION public.trust_audit();
 
 
 --
@@ -32928,6 +33209,13 @@ CREATE TRIGGER trust_recorded_by BEFORE INSERT ON public.trust_charge_types FOR 
 --
 
 CREATE TRIGGER trust_recorded_by BEFORE INSERT ON public.trust_charge_waivers FOR EACH ROW EXECUTE FUNCTION public.trust_name_recorder();
+
+
+--
+-- Name: trust_company_fee_givebacks trust_recorded_by; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trust_recorded_by BEFORE INSERT ON public.trust_company_fee_givebacks FOR EACH ROW EXECUTE FUNCTION public.trust_name_recorder();
 
 
 --
@@ -35437,6 +35725,62 @@ ALTER TABLE ONLY public.trust_company_advances
 
 ALTER TABLE ONLY public.trust_company_advances
     ADD CONSTRAINT trust_company_advances_transfer_id_fkey FOREIGN KEY (transfer_id) REFERENCES public.pgledger_transfers(id);
+
+
+--
+-- Name: trust_company_fee_givebacks trust_company_fee_givebacks_charge_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_company_fee_givebacks
+    ADD CONSTRAINT trust_company_fee_givebacks_charge_id_fkey FOREIGN KEY (charge_id) REFERENCES public.trust_charges(id);
+
+
+--
+-- Name: trust_company_fee_givebacks trust_company_fee_givebacks_fee_account_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_company_fee_givebacks
+    ADD CONSTRAINT trust_company_fee_givebacks_fee_account_fkey FOREIGN KEY (fee_account) REFERENCES public.trust_ledger_accounts(ledger_account_id);
+
+
+--
+-- Name: trust_company_fee_givebacks trust_company_fee_givebacks_pmc_id_lease_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_company_fee_givebacks
+    ADD CONSTRAINT trust_company_fee_givebacks_pmc_id_lease_id_fkey FOREIGN KEY (pmc_id, lease_id) REFERENCES public.trust_leases(pmc_id, id);
+
+
+--
+-- Name: trust_company_fee_givebacks trust_company_fee_givebacks_pmc_id_recorded_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_company_fee_givebacks
+    ADD CONSTRAINT trust_company_fee_givebacks_pmc_id_recorded_by_fkey FOREIGN KEY (pmc_id, recorded_by) REFERENCES public.trust_staff(pmc_id, id);
+
+
+--
+-- Name: trust_company_fee_givebacks trust_company_fee_givebacks_prepaid_account_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_company_fee_givebacks
+    ADD CONSTRAINT trust_company_fee_givebacks_prepaid_account_fkey FOREIGN KEY (prepaid_account) REFERENCES public.trust_ledger_accounts(ledger_account_id);
+
+
+--
+-- Name: trust_company_fee_givebacks trust_company_fee_givebacks_tenant_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_company_fee_givebacks
+    ADD CONSTRAINT trust_company_fee_givebacks_tenant_id_fkey FOREIGN KEY (tenant_id) REFERENCES public.trust_tenants(id);
+
+
+--
+-- Name: trust_company_fee_givebacks trust_company_fee_givebacks_transfer_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_company_fee_givebacks
+    ADD CONSTRAINT trust_company_fee_givebacks_transfer_id_fkey FOREIGN KEY (transfer_id) REFERENCES public.pgledger_transfers(id);
 
 
 --
@@ -40539,4 +40883,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261115000320'),
     ('20261115000400'),
     ('20261116000200'),
-    ('20261116000210');
+    ('20261116000210'),
+    ('20261116000220');

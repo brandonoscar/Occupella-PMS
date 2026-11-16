@@ -21,11 +21,13 @@ import os
 import secrets
 import uuid
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import psycopg
 
 from pms import accounts, demo
+from pms.api import rent
 
 
 def main() -> None:
@@ -485,6 +487,7 @@ def main() -> None:
         for name in ("rent", "rent-terms"):
             rent_posted_on_the_first(app, seeded["features"][name]["pmc_id"])
         rent_past_due(app, seeded["features"]["reminders"]["pmc_id"])
+        package_paid_and_fees_taken_out(app, seeded["features"]["company-fees-back"]["pmc_id"])
         seeded["features"]["drafts"]["ids"] = drafts_named(
             app, seeded["features"]["drafts"]["pmc_id"]
         )
@@ -562,6 +565,56 @@ def draws_prepared(app: psycopg.Connection[Any], pmc_id: str) -> None:
         (pmc_id, min(today.day, 28)),
     )
     app.execute("SELECT trust_prepare_owner_draws(%s, %s)", (pmc_id, today))
+
+
+def package_paid_and_fees_taken_out(app: psycopg.Connection[Any], pmc_id: str) -> None:
+    """The company-fees-back feature's PMC (docs/edge-cases.md M-153): Drew Sample's lease owes a
+    $30.00 resident benefit package every month, which the company keeps; this month's was
+    charged on the first and paid in full, and then the company took its fees out of trust. So
+    when the lease ends early this month, what the company owes back waits for its own deposit."""
+    first = datetime.now(UTC).date().replace(day=1)
+    lease = app.execute(
+        "SELECT lt.lease_id FROM trust_lease_tenants AS lt"
+        " JOIN trust_tenants AS t ON t.id = lt.tenant_id"
+        " WHERE t.pmc_id = %s AND t.display_name = 'Drew Sample'",
+        (pmc_id,),
+    ).fetchone()[0]
+    kind = app.execute(
+        "SELECT id FROM trust_charge_types WHERE pmc_id = %s"
+        " AND trust_charge_type_name(id) = 'Resident benefit package'",
+        (pmc_id,),
+    ).fetchone()[0]
+    recurring = app.execute(
+        "INSERT INTO trust_recurring_charges (pmc_id, lease_id, kind, amount, memo, starts_on,"
+        " charge_type_id) VALUES (%s, %s, 'fee', 30.00, 'Resident benefit package', %s, %s)"
+        " RETURNING id",
+        (pmc_id, lease, first, kind),
+    ).fetchone()[0]
+    charge = app.execute(
+        "INSERT INTO trust_charges (pmc_id, lease_id, due_on, kind, amount, memo,"
+        " recurring_charge_id) VALUES (%s, %s, %s, 'fee', 30.00, 'Resident benefit package', %s)"
+        " RETURNING id",
+        (pmc_id, lease, first, recurring),
+    ).fetchone()[0]
+    with app.transaction():
+        paid = rent.record_payment(
+            app,
+            uuid.UUID(pmc_id),
+            lease,
+            uuid.uuid4(),
+            Decimal("30.00"),
+            first,
+            "Check 3030",
+            method="check",
+            chosen=[(charge, Decimal("30.00"))],
+        )
+    bank = app.execute(
+        "SELECT a.bank_account_id FROM pgledger_transfers AS t"
+        " JOIN trust_ledger_accounts AS a ON a.ledger_account_id = t.to_account_id"
+        " WHERE t.id = %s",
+        (paid.transfers[0],),
+    ).fetchone()[0]
+    app.execute("SELECT trust_withdraw_pmc_fees(%s, %s, 'seed-fees', NULL, now())", (pmc_id, bank))
 
 
 def rent_past_due(app: psycopg.Connection[Any], pmc_id: str) -> None:
@@ -645,6 +698,7 @@ FEATURES = (
     "rent-due-day",
     "owner-fees",
     "company-covers",
+    "company-fees-back",
     "prepaid-rent",
     "shared-bills",
     "ownership",

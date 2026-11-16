@@ -604,7 +604,7 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   `trust_match_cutover_opening`, `trust_return_deposit`, `trust_pay_deposit_interest`, `trust_transfer_lease`, `trust_open_deposit_account`, `trust_propose_journal_entry`,
   `trust_post_journal_entry`, `trust_decline_journal_entry`, `trust_apply_assistance_payment`,
   `trust_bill_back_utility`, `trust_refund_unapplied_cash`, `trust_contribute_unapplied_cash`,
-  `trust_cover_returned_payment`, `trust_cover_take_back`,
+  `trust_cover_returned_payment`, `trust_cover_take_back`, `trust_give_back_company_fees`,
   `trust_repay_company_advance` and `trust_close_year`, which run as the table owner (`trust_charge_rent_due`, `trust_enter_recurring_bills` and
   `trust_run_rent` run with the app's own grants). It can't call pgledger's posting functions: every posting it makes goes through
   `trust_post_transfers`, which takes an idempotency key, unique per PMC, so it is safe to
@@ -1572,8 +1572,18 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   at move-out (`trust_return_deposit`) pays a company-kept fee into the company's fee account too,
   the owner balance sheet leaves such a fee out of what tenants owe the owner, and a lease end's
   credit on one comes off that fee first, as a waiver does, never the owner's rent
-  (`trust_open_charges` and the reports that write it out); what it can't take off a fee already
-  paid still comes off the rent (docs/edge-cases.md, M-153). Twelve starting kinds of fee
+  (`trust_open_charges` and the reports that write it out). What it can't take off a fee already
+  paid the company gives back (migration 20261116000220, docs/edge-cases.md M-153, GitHub issue
+  #1): `trust_end_lease` calls `trust_give_back_company_fees`, which moves it from the fee account
+  the fee was paid into to the tenant's prepaid rent there (the tenant staying on the lease first,
+  on the company's day; `trust_company_fee_givebacks`, `trust_company_fees_owed_back`), so the
+  owner's rent stays whole and move-out uses or returns it (M-072). A fee account that no longer
+  holds it all gives none: its credit comes off the rent as before until the lease's page has
+  staff give it back (`/api/rent/leases/<id>/company-fees-back`, area rent), the company's own
+  deposit of what is short going in first, never more: the books record only money in the bank.
+  What was given back is paid out of the credit, as a bounce puts a payment back: the open
+  charges, what a lease owes, the delinquency, owner balance sheet and rent roll count it, and
+  the tenant ledger shows it ("fee given back"). The AI role reads the table. Twelve starting kinds of fee
   (migration 20261106000225: the company keeps the resident benefit package and the lease
   initiation, renewal, lease change and admin fees; the owner the rest) and 49 starting expense
   accounts. `trust_report_chart_of_accounts` lists the chart (as the owner, so the AI calls no

@@ -3475,6 +3475,59 @@ test("the company covers an owner's shortfall when a payment bounces, and the ow
   await expect((await ownerProperty(page, "Demo Owner A", "Cedar House")).getByRole("cell").nth(2)).toHaveText("$90.00");
 });
 
+// docs/edge-cases.md M-153 (GitHub issue #1; the founder, 2026-11-15): Drew Sample paid this
+// month's $30.00 resident benefit package, which the company keeps, and the company took its fees
+// out of trust since. The lease ends on the month's first day: the package's days after it go
+// back to Drew as prepaid rent, not off the owner's rent. The company's fee account holds none of
+// it now, so it waits on the lease's page until staff give it back, the company's own deposit
+// first.
+test("the company gives back what it kept of a fee past a lease's early end, its own money first once its fees left trust", async ({
+  page,
+}) => {
+  const people = seed.features["company-fees-back"]!;
+  await joinAsStaff(page, people.manager);
+  const first = firstOfThisMonth();
+  const now = new Date();
+  const days = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0)).getUTCDate();
+  // What the package comes to for its one day, to the cent, and the rest of it, given back.
+  const back = DOLLARS.format(30 - Math.round((30 * 100) / days) / 100);
+
+  // The lease's page, kept to come back to: once ended, the rent roll lists it no longer.
+  await openLease(page, "Aspen Row, Unit 1");
+  const leasePage = page.url();
+  await section(page, "Move-outs");
+  const moving = page.getByRole("region", { name: "Aspen Row / Unit 1: Drew Sample" });
+  await moving.getByText("Move-out for Unit 1").click();
+  await moving.getByLabel("Last day").fill(first);
+  await moving.getByRole("button", { name: "End the lease" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "End the lease" }).click();
+  await expect(moving).toContainText(`The lease ends on ${us(first)}.`);
+
+  await page.goto(leasePage);
+  const lease = page.getByRole("main");
+  await expect(page.getByRole("heading", { level: 1, name: /^Aspen Row · Unit 1 · / })).toBeVisible();
+  const prepaidBefore = (await page.getByTestId("prepaid").textContent()) ?? "";
+  await expect(page.getByTestId("fees-back")).toHaveText(
+    `The company owes back ${back} of the fees it keeps, for the days after the lease ended.`,
+  );
+  await expect(lease).toContainText(
+    `Its fee account holds $0.00 of it: the company deposits ${back} of its own money first.`,
+  );
+  await page.getByRole("button", { name: new RegExp(`^Give back \\${back.replace(".", "\\.")}`) }).click();
+  await expect(page.getByRole("alertdialog")).toContainText(
+    `Give back ${back} as the tenant's prepaid rent? ${back} of the company's own money goes into trust first.`,
+  );
+  await page.getByRole("alertdialog").getByRole("button", { name: "Give it back", exact: true }).click();
+  await expect(page.getByText(`Gave back ${back} as prepaid rent.`)).toBeVisible();
+  await expect(page.getByTestId("fees-back")).toHaveCount(0);
+  const before = Number(prepaidBefore.replace(/[$,]/g, ""));
+  const given = Number(back.replace(/[$,]/g, ""));
+  await expect(page.getByTestId("prepaid")).toHaveText(DOLLARS.format(before + given));
+  await leaseTab(page, "Ledger");
+  await expect(lease.getByText("Fee given back as prepaid rent").first()).toBeVisible();
+  await expectAccessible(page);
+});
+
 test("a company has tenants' prepaid rent pay their new rent by itself, and Run rent now uses it", async ({ page }) => {
   const people = seed.features["prepaid-rent"]!;
   await joinAsStaff(page, people.manager);

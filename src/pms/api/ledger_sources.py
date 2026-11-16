@@ -488,9 +488,16 @@ SELECT step, id FROM entries ORDER BY on_date, step, at, id
 STEP: dict[int, LedgerKind] = {1: "charge", 2: "payment", 3: "returned"}
 # A ledger row's item for a payment and a returned payment; any other item is a charge.
 ITEM = {"payment": "payment", "bounced payment": "returned"}
-# Lines that open nothing: the lease's, its balance's, and memo lines that change no balance (a
-# deposit the owner holds, outside trust, migration 20261106000241).
-NO_SOURCE = ("lease", "balance", "owner-held deposit", "owner-held deposit settled")
+# Lines that open nothing: the lease's, its balance's, memo lines that change no balance (a
+# deposit the owner holds, outside trust, migration 20261106000241), and a fee the company gave
+# back as prepaid rent (migration 20261116000220).
+NO_SOURCE = (
+    "lease",
+    "balance",
+    "owner-held deposit",
+    "owner-held deposit settled",
+    "fee given back",
+)
 
 
 def ledger_rows(
