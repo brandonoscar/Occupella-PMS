@@ -242,6 +242,10 @@ AREA_PATHS = (
     ("/api/payables/company-fees", "owners"),
     ("/api/payouts/draw-day", "owners"),  # the draw day, and how each owner is paid
     ("/api/payouts/owners/", "owners"),
+    # A draw or a bill's payment that came back, or whose check is voided (migration
+    # 20261116000400): the payout's own area.
+    ("/api/payouts/draws/", "owners"),
+    ("/api/payouts/bill-payments/", "bills"),
     ("/api/payouts/vendors/", "setup"),  # a vendor's bank account, as their profile
     ("/api/payouts/bank-accounts/", "setup"),  # what each bank asks in an ACH file
     ("/api/budgets", "budgets"),

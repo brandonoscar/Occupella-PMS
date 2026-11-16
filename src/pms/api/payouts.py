@@ -25,9 +25,10 @@ import psycopg
 from fastapi import APIRouter, HTTPException, Response
 from pydantic import BaseModel, Field, StringConstraints, model_validator
 
-from pms import sealed
-from pms.api.deps import Conn, FromThisSite, Staff, download
+from pms import days, sealed
+from pms.api.deps import Conn, FromThisSite, Staff, download, refusal
 from pms.payouts import checks, nacha
+from pms.wording import us_day
 
 router = APIRouter(prefix="/api/payouts")
 
@@ -117,10 +118,21 @@ class BankShown(BaseModel):
     recorded_by: str | None
 
 
+class AchReturned(BaseModel):
+    """An owner's last ACH draw the bank returned, since their bank account or way of being paid
+    last changed: the next draw by ACH asks staff to check it first."""
+
+    on: date
+    reason: str
+
+
 class Payee(BaseModel):
     # How an owner is paid (a check unless they chose ACH); a vendor's is on their profile.
     method: PayoutMethod | None
     bank: BankShown | None
+    # An owner's last ACH draw the bank returned, until their bank account or way of being paid
+    # is recorded again (migration 20261116000400).
+    ach_returned: AchReturned | None = None
 
 
 Who = Literal["owner", "vendor"]
@@ -176,7 +188,9 @@ def owner_payee(session: Staff, conn: Conn, owner_id: UUID) -> Payee:
     payee_of(conn, session.pmc_id, "owner", owner_id)
     found = bank_of(conn, session.pmc_id, "owner", owner_id)
     return Payee(
-        method=owner_method(conn, session.pmc_id, owner_id), bank=found[5] if found else None
+        method=owner_method(conn, session.pmc_id, owner_id),
+        bank=found[5] if found else None,
+        ach_returned=ach_returned(conn, session.pmc_id, [owner_id]).get(owner_id),
     )
 
 
@@ -307,20 +321,10 @@ def bank_account_of(conn: psycopg.Connection[Any], pmc_id: UUID, bank: UUID) -> 
 
 
 def next_check(conn: psycopg.Connection[Any], pmc_id: UUID, bank: UUID) -> int:
-    """The next check's number: one past the highest recorded on a payout from the account, and
-    no lower than the first number its settings give (1 without one)."""
-    row = conn.execute(
-        "SELECT greatest("
-        " coalesce((SELECT s.first_check_number FROM trust_bank_payout_settings AS s"
-        "  WHERE s.pmc_id = %(pmc)s AND s.bank_account_id = %(bank)s"
-        "  ORDER BY s.created_at DESC, s.id DESC LIMIT 1), 1),"
-        " coalesce((SELECT max(m.check_number::bigint) + 1 FROM trust_payout_methods AS m"
-        "  JOIN pgledger_transfers AS t ON t.id = m.transfer_id"
-        "  JOIN trust_ledger_accounts AS a ON a.ledger_account_id = t.to_account_id"
-        "  WHERE m.pmc_id = %(pmc)s AND a.kind = 'bank_cash' AND a.bank_account_id = %(bank)s"
-        "  AND m.check_number IS NOT NULL), 1))",
-        {"pmc": pmc_id, "bank": bank},
-    ).fetchone()
+    """The next check's number: one past the highest recorded on a payout from the account or
+    reissued from it (a check voided, migration 20261116000400), and no lower than the first
+    number its settings give (1 without one)."""
+    row = conn.execute("SELECT trust_next_check_number(%s, %s)", (pmc_id, bank)).fetchone()
     assert row is not None
     return int(row[0])
 
@@ -575,11 +579,14 @@ class Item:
     # What it pays: "Owner draw, Elm Court" or "Bill PLB-1001".
     detail: str
     reference: str
+    # Its money came back (returned by the bank, or its check voided and not reissued).
+    came_back: bool = False
 
 
 ITEMS = """
 SELECT i.owner_id, i.vendor_id, coalesce(o.display_name, v.display_name), t.amount,
-       m.check_number, pr.display_name, bl.reference
+       trust_payout_check_number(i.transfer_id), pr.display_name, bl.reference,
+       EXISTS (SELECT 1 FROM trust_payout_returns AS r WHERE r.transfer_id = i.transfer_id)
 FROM trust_payout_run_items AS i
 JOIN pgledger_transfers AS t ON t.id = i.transfer_id
 LEFT JOIN trust_payout_methods AS m ON m.transfer_id = i.transfer_id
@@ -605,6 +612,7 @@ def items_of(conn: psycopg.Connection[Any], run: UUID) -> list[Item]:
             check_number=row[4],
             detail=f"Owner draw, {row[5]}" if row[0] else f"Bill {row[6]}",
             reference="OWNER DRAW" if row[0] else row[6],
+            came_back=row[7],
         )
         for row in conn.execute(ITEMS, (run,)).fetchall()
     ]
@@ -758,17 +766,32 @@ ORDER BY c.created_at DESC, c.id DESC LIMIT 1
 """
 
 
+CheckNumber = Annotated[str, StringConstraints(pattern=r"^[0-9]{1,15}$")]
+
+
 @router.get("/runs/{run_id}/checks")
-def checks_file(_site: FromThisSite, session: Staff, conn: Conn, run_id: UUID) -> Response:
+def checks_file(
+    _site: FromThisSite,
+    session: Staff,
+    conn: Conn,
+    run_id: UUID,
+    number: CheckNumber | None = None,
+) -> Response:
     """The run's checks, one a page, to print on the company's pre-printed stock: one to each
-    payee, its stubs listing what it pays."""
+    payee, its stubs listing what it pays, each under the number it carries today (a voided
+    check's reissue; one voided and not reissued prints no more). With a number, that check
+    alone, to print again."""
     run = take_file(conn, session, run_id, "check")
     company = conn.execute(
         "SELECT display_name FROM trust_pmcs WHERE pmc_id = %s", (session.pmc_id,)
     ).fetchone()
     grouped: dict[Any, list[Item]] = defaultdict(list)
     for item in items_of(conn, run_id):
+        if item.came_back or (number is not None and item.check_number != number):
+            continue
         grouped[(item.check_number, item.owner_id or item.vendor_id)].append(item)
+    if not grouped:
+        raise HTTPException(404, "no check of that number in this run")
     printed = []
     for (number, payee), items in sorted(grouped.items(), key=lambda g: int(g[0][0] or 0)):
         address = conn.execute(ADDRESS, (session.pmc_id, payee, payee)).fetchone()
@@ -865,3 +888,359 @@ def waiting_draws_of(conn: psycopg.Connection[Any], pmc_id: UUID) -> DrawRun | N
         lines=lines,
         total=money(sum((Decimal(line.amount) for line in lines), Decimal(0))),
     )
+
+
+# --- payouts that came back, and checks voided (migration 20261116000400) --------------------
+
+
+class CameBack(BaseModel):
+    # 'bank return': sent by ACH and returned by the bank; 'check void': its check voided and
+    # not reissued.
+    cause: Literal["bank return", "check void"]
+    on: date
+    reason: str
+    recorded_by: str
+
+
+class VoidedCheck(BaseModel):
+    # The number voided (none: recorded without one) and the one it was reissued as (none: not
+    # reissued, the money came back).
+    number: str | None
+    reissued_as: str | None
+    on: date
+    reason: str
+    recorded_by: str
+
+
+PayoutKind = Literal["draw", "bill"]
+
+
+class Sent(BaseModel):
+    """A payout: an owner's draw or a bill's payment, how it went, and what became of it."""
+
+    transfer_id: str
+    kind: PayoutKind
+    paid_on: date
+    amount: str
+    method: PayoutMethod | None
+    # The number its check carries today: its last reissue's, else the one it was paid with.
+    check_number: str | None
+    payee: str
+    owner_id: UUID | None
+    vendor_id: UUID | None
+    bill_id: UUID | None
+    # "Owner draw, Elm Court" or "Bill PLB-1001".
+    detail: str
+    bank_account: str
+    # The payout run whose file it is in, if the PMS wrote one.
+    run_id: UUID | None
+    came_back: CameBack | None
+    voided_checks: list[VoidedCheck]
+    # 'paid'; 'returned' by the bank; 'void': its check voided and not reissued.
+    status: Literal["paid", "returned", "void"]
+
+
+SENT = """
+WITH payouts AS (
+    SELECT d.transfer_id, 'draw' AS kind FROM trust_owner_draws AS d
+    WHERE d.pmc_id = %(pmc)s AND %(bill)s::uuid IS NULL
+      AND coalesce(%(kind)s::text, 'owners') = 'owners'
+    UNION ALL
+    SELECT p.transfer_id, 'bill' FROM trust_bill_payments AS p
+    WHERE p.pmc_id = %(pmc)s AND p.step = 'paid' AND %(owner)s::uuid IS NULL
+      AND coalesce(%(kind)s::text, 'bills') = 'bills'
+      AND (%(bill)s::uuid IS NULL OR p.bill_id = %(bill)s::uuid)
+)
+SELECT t.id, x.kind, (t.event_at AT TIME ZONE 'UTC')::date, t.amount, m.method,
+       trust_payout_check_number(t.id), coalesce(o.display_name, v.display_name), o.id, v.id,
+       b.id, pr.display_name, b.reference, ba.display_name, i.run_id,
+       r.cause, r.returned_on, r.reason, rs.display_name
+FROM payouts AS x
+JOIN pgledger_transfers AS t ON t.id = x.transfer_id
+JOIN trust_ledger_accounts AS c ON c.ledger_account_id = t.to_account_id
+JOIN trust_bank_accounts AS ba ON ba.id = c.bank_account_id
+LEFT JOIN trust_owner_draws AS d ON d.transfer_id = t.id
+LEFT JOIN trust_ledger_accounts AS oa ON oa.ledger_account_id = d.ledger_account_id
+LEFT JOIN trust_owners AS o ON o.id = oa.owner_id
+LEFT JOIN trust_properties AS pr ON pr.id = oa.property_id
+LEFT JOIN trust_bill_payments AS p ON p.transfer_id = t.id AND p.step = 'paid'
+LEFT JOIN trust_bills AS b ON b.id = p.bill_id
+LEFT JOIN trust_vendors AS v ON v.id = b.vendor_id
+LEFT JOIN trust_payout_methods AS m ON m.transfer_id = t.id
+LEFT JOIN trust_payout_run_items AS i ON i.transfer_id = t.id
+LEFT JOIN trust_payout_returns AS r ON r.transfer_id = t.id
+LEFT JOIN trust_staff AS rs ON rs.id = r.recorded_by
+WHERE (%(owner)s::uuid IS NULL OR o.id = %(owner)s::uuid)
+  AND (%(run)s::uuid IS NULL OR i.run_id = %(run)s::uuid)
+  AND (%(transfer)s::text IS NULL OR t.id = %(transfer)s::text)
+ORDER BY t.event_at DESC, t.id DESC
+LIMIT 50
+"""
+
+VOIDS = """
+SELECT v.transfer_id, v.check_number, v.reissued_as, v.voided_on, v.reason, s.display_name
+FROM trust_check_voids AS v JOIN trust_staff AS s ON s.id = v.recorded_by
+WHERE v.transfer_id = ANY(%s)
+ORDER BY v.created_at, v.id
+"""
+
+
+def sent_of(
+    conn: psycopg.Connection[Any],
+    pmc_id: UUID,
+    *,
+    kind: Kind | None = None,
+    owner: UUID | None = None,
+    bill: UUID | None = None,
+    run: UUID | None = None,
+    transfer: str | None = None,
+) -> list[Sent]:
+    """The company's latest payouts, newest first, maybe an owner's, a bill's or a run's."""
+    rows = conn.execute(
+        SENT,
+        {
+            "pmc": pmc_id,
+            "kind": kind,
+            "owner": owner,
+            "bill": bill,
+            "run": run,
+            "transfer": transfer,
+        },
+    ).fetchall()
+    voided: dict[str, list[VoidedCheck]] = defaultdict(list)
+    for t, number, reissued, on, reason, by in conn.execute(
+        VOIDS, ([row[0] for row in rows],)
+    ).fetchall():
+        voided[t].append(
+            VoidedCheck(number=number, reissued_as=reissued, on=on, reason=reason, recorded_by=by)
+        )
+    found = []
+    for (
+        t,
+        what,
+        paid_on,
+        amount,
+        method,
+        number,
+        payee,
+        owner_id,
+        vendor_id,
+        bill_id,
+        place,
+        reference,
+        bank,
+        run_id,
+        cause,
+        back_on,
+        reason,
+        by,
+    ) in rows:
+        back = (
+            None
+            if cause is None
+            else CameBack(cause=cause, on=back_on, reason=reason, recorded_by=by)
+        )
+        found.append(
+            Sent(
+                transfer_id=t,
+                kind=what,
+                paid_on=paid_on,
+                amount=money(amount),
+                method=method,
+                check_number=number,
+                payee=payee,
+                owner_id=owner_id,
+                vendor_id=vendor_id,
+                bill_id=bill_id,
+                detail=f"Owner draw, {place}" if what == "draw" else f"Bill {reference}",
+                bank_account=bank,
+                run_id=run_id,
+                came_back=back,
+                voided_checks=voided[t],
+                status=STATUS[cause],
+            )
+        )
+    return found
+
+
+STATUS: dict[str | None, Literal["paid", "returned", "void"]] = {
+    None: "paid",
+    "bank return": "returned",
+    "check void": "void",
+}
+
+
+@router.get("/sent")
+def sent(
+    session: Staff,
+    conn: Conn,
+    kind: Kind | None = None,
+    owner_id: UUID | None = None,
+    bill_id: UUID | None = None,
+    run_id: UUID | None = None,
+) -> list[Sent]:
+    """The latest payouts (owners' draws and bills' payments), newest first, maybe of a kind, an
+    owner, a bill or a payout run: how each went, its check's number today, and whether its money
+    came back."""
+    return sent_of(conn, session.pmc_id, kind=kind, owner=owner_id, bill=bill_id, run=run_id)
+
+
+Reason = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+
+
+class Returned(BaseModel):
+    # Made by the page, so sending it again puts nothing back twice.
+    request_id: UUID
+    # The day the bank returned it.
+    on: date
+    # Why, as the bank said: "Account closed".
+    reason: Reason
+
+
+class Voided(BaseModel):
+    request_id: UUID
+    on: date
+    reason: Reason
+    # True: the next check number pays it instead, and no money moves. False: void only, and its
+    # money comes back into trust.
+    reissue: bool
+
+
+def payout_of(conn: psycopg.Connection[Any], pmc_id: UUID, kind: PayoutKind, transfer: str) -> Sent:
+    found = sent_of(conn, pmc_id, kind="owners" if kind == "draw" else "bills", transfer=transfer)
+    if not found:
+        raise HTTPException(404, "no such draw" if kind == "draw" else "no such bill payment")
+    return found[0]
+
+
+# What the database refuses of a return or a void: a closed period, the roles and the signers.
+COME_BACK_REFUSALS = (
+    psycopg.errors.CheckViolation,
+    psycopg.errors.InvalidParameterValue,
+    psycopg.errors.UniqueViolation,
+    psycopg.errors.InsufficientPrivilege,
+)
+
+
+def refused(error: psycopg.Error) -> HTTPException:
+    status = 403 if isinstance(error, psycopg.errors.InsufficientPrivilege) else 409
+    return HTTPException(status, refusal(error))
+
+
+def put_back(
+    conn: psycopg.Connection[Any], session: Any, kind: PayoutKind, transfer: str, why: Returned
+) -> Sent:
+    payout = payout_of(conn, session.pmc_id, kind, transfer)
+    key = f"returned:{why.request_id}"
+    if payout.came_back is not None:
+        if conn.execute(
+            "SELECT 1 FROM trust_payout_returns WHERE transfer_id = %s AND request_key = %s",
+            (transfer, key),
+        ).fetchone():
+            return payout  # a retry: recorded already
+        raise HTTPException(409, f"this payout came back already, on {us_day(payout.came_back.on)}")
+    if payout.method != "EFT":
+        raise HTTPException(
+            409, "this payout was not sent by ACH: void its check instead if it was never cashed"
+        )
+    on_a_day_since(conn, session.pmc_id, payout, why.on)
+    try:
+        with conn.transaction():  # a savepoint: a refusal leaves the request's transaction usable
+            conn.execute(
+                "SELECT trust_return_payout(%s, %s, %s, %s, %s)",
+                (session.pmc_id, transfer, why.on, why.reason, key),
+            )
+    except COME_BACK_REFUSALS as error:
+        raise refused(error) from None
+    return payout_of(conn, session.pmc_id, kind, transfer)
+
+
+def on_a_day_since(conn: psycopg.Connection[Any], pmc_id: UUID, payout: Sent, on: date) -> None:
+    if on > days.today(conn, pmc_id):
+        raise HTTPException(422, "it is recorded on the day it happened, not a later one")
+    if on < payout.paid_on:
+        raise HTTPException(
+            422, f"the payout was made on {us_day(payout.paid_on)}: pick that day or a later one"
+        )
+
+
+def void(
+    conn: psycopg.Connection[Any], session: Any, kind: PayoutKind, transfer: str, why: Voided
+) -> Sent:
+    payout = payout_of(conn, session.pmc_id, kind, transfer)
+    key = f"void:{why.request_id}"
+    if conn.execute(
+        "SELECT 1 FROM trust_check_voids WHERE transfer_id = %s AND request_key = %s",
+        (transfer, key),
+    ).fetchone():
+        return payout  # a retry: voided already
+    if payout.came_back is not None:
+        raise HTTPException(409, f"this payout came back already, on {us_day(payout.came_back.on)}")
+    if payout.method != "check":
+        raise HTTPException(409, "this payout was sent by ACH: record it returned by the bank")
+    on_a_day_since(conn, session.pmc_id, payout, why.on)
+    try:
+        with conn.transaction():
+            conn.execute(
+                "SELECT trust_void_check(%s, %s, %s, %s, %s, %s)",
+                (session.pmc_id, transfer, why.reissue, why.on, why.reason, key),
+            )
+    except COME_BACK_REFUSALS as error:
+        raise refused(error) from None
+    return payout_of(conn, session.pmc_id, kind, transfer)
+
+
+@router.post("/draws/{transfer_id}/returned", status_code=201)
+def draw_returned(session: Staff, conn: Conn, transfer_id: str, why: Returned) -> Sent:
+    """Records that the bank returned an owner's draw sent by ACH (an account closed, no such
+    account): its money comes back into the owner's balance, dated the day the bank returned it,
+    once. The owner's way of being paid reads as returned until staff check their bank account.
+    Takes disburse, and the trust bank account's signers once it has a broker."""
+    return put_back(conn, session, "draw", transfer_id, why)
+
+
+@router.post("/bill-payments/{transfer_id}/returned", status_code=201)
+def bill_payment_returned(session: Staff, conn: Conn, transfer_id: str, why: Returned) -> Sent:
+    """Records that the bank returned a bill's payment sent by ACH: its money comes back into the
+    vendor's account the bill was set aside in, and the bill is owed again by that part, once."""
+    return put_back(conn, session, "bill", transfer_id, why)
+
+
+@router.post("/draws/{transfer_id}/void-check", status_code=201)
+def draw_check_void(session: Staff, conn: Conn, transfer_id: str, why: Voided) -> Sent:
+    """Voids the check an owner's draw was paid by, with every payout on that check: reissued, it
+    takes the trust bank account's next check number and no money moves; not reissued, its money
+    comes back into the owner's balance. Once per request."""
+    return void(conn, session, "draw", transfer_id, why)
+
+
+@router.post("/bill-payments/{transfer_id}/void-check", status_code=201)
+def bill_payment_check_void(session: Staff, conn: Conn, transfer_id: str, why: Voided) -> Sent:
+    """Voids the check a bill's payment went by, with every payout on that check: reissued, the
+    next check number pays it; not reissued, its money comes back and the bill is owed again."""
+    return void(conn, session, "bill", transfer_id, why)
+
+
+def ach_returned(
+    conn: psycopg.Connection[Any], pmc_id: UUID, owners: list[UUID]
+) -> dict[UUID, AchReturned]:
+    """Each of these owners whose last ACH draw came back after their bank account and way of
+    being paid were last recorded."""
+    return {
+        owner: AchReturned(on=on, reason=reason)
+        for owner, on, reason in conn.execute(
+            "SELECT DISTINCT ON (a.owner_id) a.owner_id, r.returned_on, r.reason"
+            " FROM trust_payout_returns AS r"
+            " JOIN trust_owner_draws AS d ON d.transfer_id = r.transfer_id"
+            " JOIN trust_ledger_accounts AS a ON a.ledger_account_id = d.ledger_account_id"
+            " WHERE r.pmc_id = %s AND r.cause = 'bank return' AND a.owner_id = ANY(%s)"
+            "  AND NOT EXISTS (SELECT 1 FROM trust_payee_bank_accounts AS k"
+            "   WHERE k.pmc_id = r.pmc_id AND k.owner_id = a.owner_id"
+            "   AND k.created_at > r.created_at)"
+            "  AND NOT EXISTS (SELECT 1 FROM trust_owner_payout_methods AS m"
+            "   WHERE m.pmc_id = r.pmc_id AND m.owner_id = a.owner_id"
+            "   AND m.created_at > r.created_at)"
+            " ORDER BY a.owner_id, r.created_at DESC",
+            (pmc_id, owners),
+        ).fetchall()
+    }

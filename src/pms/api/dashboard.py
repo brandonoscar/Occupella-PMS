@@ -414,7 +414,10 @@ SELECT (coalesce(
      WHERE r.bank_account_id = b.id AND r.approved_at < %(cutoff)s),
     b.opened_at,
     (SELECT min(s.first_day)::timestamp AT TIME ZONE 'UTC' FROM trust_bank_statements AS s
-     WHERE s.bank_account_id = b.id AND s.imported_at < %(cutoff)s)
+     WHERE s.bank_account_id = b.id AND s.imported_at < %(cutoff)s
+       -- Not one removed by then (migration 20261116000410).
+       AND NOT EXISTS (SELECT 1 FROM trust_bank_statement_removals AS x
+                       WHERE x.statement_id = s.id AND x.created_at < %(cutoff)s))
   ) AT TIME ZONE 'UTC')::date
 FROM trust_bank_accounts AS b WHERE b.id = %(bank)s
 """

@@ -381,7 +381,9 @@ def owner_draw(
     conn: psycopg.Connection[Any], transfer_id: str, change: Decimal, on: date
 ) -> Source | None:
     found = conn.execute(
-        "SELECT d.amount, m.method, m.check_number, t.owner_id"
+        # The number its check carries today (a voided check's reissue, migration
+        # 20261116000400).
+        "SELECT d.amount, m.method, trust_payout_check_number(d.transfer_id), t.owner_id"
         " FROM trust_owner_draws AS d"
         " JOIN trust_ledger_accounts AS t ON t.ledger_account_id = d.ledger_account_id"
         " LEFT JOIN trust_payout_methods AS m ON m.transfer_id = d.transfer_id"

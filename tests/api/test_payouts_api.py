@@ -199,7 +199,11 @@ def test_an_owners_bank_account_is_sealed_and_only_its_last_four_come_back(
     client, conn, staff, pmc
 ):
     owner = pmc.owners[0].owner_id
-    assert ok(client.get(f"/api/payouts/owners/{owner}")) == {"method": "check", "bank": None}
+    assert ok(client.get(f"/api/payouts/owners/{owner}")) == {
+        "method": "check",
+        "bank": None,
+        "ach_returned": None,
+    }
     ok(send(client, f"payouts/owners/{owner}/method", method="EFT"))
 
     shown = owner_bank(client, pmc)
