@@ -2137,3 +2137,32 @@ tests = [
   "tests/api/test_dashboard.py::test_rent_paid_in_full_after_a_day_was_past_due_on_it",
   "tests/api/test_dashboard.py::test_a_tenant_whose_name_has_a_comma_counts_once",
 ]
+
+[[invariant]]
+id = "a-payout-comes-back-once-and-a-reissued-check-is-new"
+statement = "Payouts that come back (migration 20261116000400, docs/edge-cases.md P-115, P-116, P-121): an owner's draw or a bill's payment sent by ACH that the bank returned, or paid by a check voided and not reissued, comes back from the trust bank account's cash to where it left from (the owner's property account; the vendor's account the bill was set aside in, so the bill is owed again by that part and the reports count it unpaid), once per payout, dated the day it came back, with why and naming who, taking disburse and the account's signers. A check voided and reissued takes a number no check of the account carried before, for every payout on it, and moves no money. Every trust bank account ties out and no bill is paid past its amount."
+tests = [
+  "tests/properties/test_payout_come_back_properties.py::test_a_payout_comes_back_once_and_a_reissued_check_takes_a_new_number",
+  "tests/test_payouts_come_back.py::test_a_draw_the_bank_returned_comes_back_to_the_owner_once_on_the_day_returned",
+  "tests/test_payouts_come_back.py::test_a_vendors_ach_payment_that_came_back_reopens_its_bill_by_that_part",
+  "tests/test_payouts_come_back.py::test_putting_a_payout_back_takes_disburse_and_the_accounts_signers",
+  "tests/test_payouts_come_back.py::test_a_check_voided_and_reissued_takes_the_next_number_and_moves_no_money",
+  "tests/test_payouts_come_back.py::test_a_check_voided_alone_puts_its_money_back_and_is_void_after",
+  "tests/api/test_payouts_come_back_api.py::test_a_returned_ach_draw_comes_back_once_and_flags_how_the_owner_is_paid",
+  "tests/api/test_payouts_come_back_api.py::test_a_vendors_payment_that_came_back_reopens_its_bill",
+  "tests/api/test_payouts_come_back_api.py::test_a_check_voided_and_reissued_prints_again_under_its_new_number",
+]
+
+[[invariant]]
+id = "a-removed-statement-reads-as-never-imported"
+statement = "Removing a bank statement imported by mistake (migration 20261116000410, docs/edge-cases.md P-130): only the latest statement kept of a trust bank account is removed, while none of its lines is in a match not undone and no approved reconciliation covers its days, once, with why and naming who. Everything that reads statements leaves it out: the next statement follows the last one kept, its lines are matched to nothing, the worksheet, preparation and approval count only the statements kept, and its file may come in again while a file kept comes in once."
+tests = [
+  "tests/properties/test_statement_removal_properties.py::test_only_the_latest_statement_is_removed_and_the_rest_read_as_if_it_never_came",
+  "tests/test_statement_removals.py::test_a_removed_statement_is_left_out_and_its_file_comes_in_again",
+  "tests/test_statement_removals.py::test_only_the_latest_statement_kept_is_removed",
+  "tests/test_statement_removals.py::test_a_statement_with_a_line_matched_stays_until_its_match_is_undone",
+  "tests/test_statement_removals.py::test_a_statement_an_approved_reconciliation_covers_stays",
+  "tests/test_statement_removals.py::test_the_next_period_starts_at_the_first_statement_kept",
+  "tests/api/test_statement_removals_api.py::test_the_latest_statement_is_removed_and_the_right_file_comes_in",
+  "tests/api/test_statement_removals_api.py::test_the_import_shows_a_files_days_lines_and_balances_before_it_goes_in",
+]

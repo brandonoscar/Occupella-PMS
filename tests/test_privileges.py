@@ -147,6 +147,10 @@ TABLES = {
     # through trust_post_transfers and trust_reverse_payment.
     "trust_refunds": {"SELECT", "INSERT"},
     "trust_refund_outcomes": {"SELECT", "INSERT"},
+    # A payout whose money came back, and a check voided (migration 20261116000400): written
+    # only by trust_return_payout and trust_void_check.
+    "trust_payout_returns": {"SELECT"},
+    "trust_check_voids": {"SELECT"},
     # QuickBooks names (migration 0102): staff name a ledger account for QuickBooks; the latest
     # row holds, so a change is an insert. The ids order the rows.
     "trust_quickbooks_accounts": {"SELECT", "INSERT"},
@@ -215,6 +219,8 @@ TABLES = {
     # Bank statements: staff import them; matches are written only by their functions.
     "trust_bank_statements": {"SELECT", "INSERT"},
     "trust_bank_statement_lines": {"SELECT", "INSERT"},
+    # A statement imported by mistake, removed (migration 20261116000410): staff record it.
+    "trust_bank_statement_removals": {"SELECT", "INSERT"},
     "trust_bank_matches": {"SELECT"},
     "trust_bank_match_lines": {"SELECT"},
     "trust_bank_match_transfers": {"SELECT"},
@@ -682,6 +688,22 @@ FUNCTIONS = {
     # of the account), and the company's cover of what a refund or a part return leaves short.
     "trust_check_refund()": set(),
     "trust_cover_take_back(uuid,text,text,text[],numeric[],text,timestamptz)": {"trust_app"},
+    # Payouts that come back, and checks voided (migration 20261116000400): the two write paths,
+    # what is paid of a bill less what came back, a payout's check number today, the next check
+    # number, and the helpers and triggers they run as the owner.
+    "trust_return_payout(uuid,text,date,text,text)": {"trust_app"},
+    "trust_void_check(uuid,text,boolean,date,text,text)": {"trust_app"},
+    "trust_bill_paid(uuid)": {"trust_app"},
+    "trust_payout_check_number(text)": {"trust_app"},
+    "trust_next_check_number(uuid,uuid)": {"trust_app"},
+    "trust_payout_of(uuid,text)": set(),
+    "trust_put_payout_back(uuid,text,text,date,text,text,uuid)": set(),
+    "trust_check_payout_return_signer()": set(),
+    "trust_check_check_void_signer()": set(),
+    # A statement removed (migration 20261116000410): its checks, and that no line of it is
+    # matched.
+    "trust_check_bank_statement_removal()": set(),
+    "trust_refuse_matching_a_removed_line()": set(),
     "trust_check_owner_held_outcome()": set(),
     # A company's time zone and its day (migration 20261104000900): read from its profile, which
     # the AI role never reads.
@@ -1083,6 +1105,10 @@ SECURITY_DEFINER = {
     # Gives back a fee the company keeps, a lease end's credit of it, as prepaid rent, writing
     # the record only it writes (migration 20261116000220).
     "trust_give_back_company_fees(uuid,uuid,timestamptz)",
+    # A payout's money back through the cash, and a check voided (migration 20261116000400):
+    # each posts or numbers and writes a record only it writes.
+    "trust_return_payout(uuid,text,date,text,text)",
+    "trust_void_check(uuid,text,boolean,date,text,text)",
     # Reads the chart of accounts for the AI role through the app's helpers (codes, names today,
     # archivals, payees), returning only the chart (migration 20261106000230).
     "trust_report_chart_of_accounts(uuid)",
