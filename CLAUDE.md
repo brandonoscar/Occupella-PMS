@@ -1366,6 +1366,16 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   their forwarding address (their contact mailing address) carrying the receipts and the lease's
   move-out photos (`src/pms/deposit_statement.py`, pypdf), downloaded by staff or the tenant and
   emailed (`deposit_statement`, its PDF made when sent; again after a receipt comes in).
+  Since migration 20261116000300 (the founder, 11/15, D-129; `src/pms/deposit_deadline.py`,
+  `src/pms/api/commercial.py`) a property is residential or commercial from a day
+  (`trust_property_uses`, its page, area setup; residential with none), a lease commercial when
+  its property is on its last day. A commercial lease's deposit is due back its own return days
+  after its last day (`trust_lease_deposit_return_days`, set in Add lease or on its page; none on
+  file keeps the strictest rule and says so); a residential lease's 14 or 10 days count from the
+  day its tenants left: the earliest of its last day, the day staff enter at Move-out's end
+  (`trust_lease_vacate_days`, within the lease, not after today) and the latest notice's day of a
+  tenant still on it, once past. Move-outs, the Dashboard and the statement say how it counted.
+  All append-only, naming who; the AI role reads them.
 - Deposit interest (migration 0122, q041, `docs/law.md`): a property's yearly rate on its deposits
   from a day (`trust_deposit_interest_terms`, as late fee terms; 0 earns none; set on its page,
   `POST /api/setup/deposit-interest`). Each day's deposit earns the day's rate over the days in its
@@ -1686,7 +1696,9 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   was returned. Their deposit moves, all of it, inside the security-deposit account to a tenant
   who stays, or stays under their name until the lease's deposit is returned; one on another
   lease still keeps it with that lease. A tenant who left gets no reminder or late notice, files
-  nothing more under the lease in the portal (they still read it), holds no prepaid rent a
+  nothing more under the lease in the portal (they read it only up to their day: its ledger,
+  charges, payments, files, notices, requests, renewals and announcements after it read as not
+  there, their own receipts and deposit staying; U-100), holds no prepaid rent a
   payment brings, and a renewal leaves them out. Others living there (`trust_lease_occupants`),
   pets and assistance animals (`trust_lease_pets`: no pet rent, fee or deposit for an assistance
   animal), vehicles (`trust_lease_vehicles`) and guarantors (`trust_lease_guarantors`) are kept on

@@ -256,7 +256,10 @@ much a lease-break fee may be, differ by state and stay the company's (NOT VERIF
   can't tell pet rent from other fees); it names the rule where the animal is recorded.
 - A tenant leaving names the day; their deposit moves, inside the security-deposit trust account,
   to a tenant who stays, or stays under their name until the lease's deposit is returned. No money
-  leaves trust.
+  leaves trust. From then on the portal shows them the lease only up to their day (the founder,
+  11/15, docs/edge-cases.md U-100): what the staying tenants are charged and pay later, and the
+  files, notices, requests, renewals and announcements after it, are the staying tenants' business,
+  not theirs. Their own receipts up to then, their deposit and its statement stay theirs.
 - A lease-break fee is the property's terms in force on the lease's first day (what the lease was
   signed under), charged only when staff end a lease before its end date and tick it.
 
@@ -355,12 +358,19 @@ did not resolve from the container, so no statute was read in full.
 - Local ordinances may set shorter deadlines than the state's.
 
 **What the PMS does.**
-- Each lease past its last day whose deposit is still held shows the day it is due back: 14 days
-  after its last day, 10 while the lease owes nothing (so nothing would be kept), the strictest
-  found. Only what was charged by the tenth day counts: a fee charged once the ten days had run out
-  never moves a deadline already missed to fourteen (docs/edge-cases.md D-128). The Move-outs
-  page shows it on each lease, past due once the day has passed, and the Dashboard lists every
-  one until the deposit is returned.
+- Each residential lease whose tenants have left and whose deposit is still held shows the day it
+  is due back: 14 days after the day its tenants left, 10 while the lease owes nothing (so nothing
+  would be kept), the strictest found. Since migration 20261116000300 (the founder, 11/15,
+  docs/edge-cases.md D-129) that day is when they actually left, as New York counts from vacating:
+  the earliest of the lease's last day, the day staff enter at Move-out's end ("Day they left")
+  and the last day of the latest notice to move out a tenant still on the lease gave, once that day
+  has passed. Only what was charged by the tenth day after it counts: a fee charged once the ten
+  days had run out never moves a deadline already missed to fourteen (D-128). The Move-outs page
+  shows it on each lease with how it was counted, past due once the day has passed, the Dashboard
+  lists every one until the deposit is returned, and the statement letter says when it was due
+  and why. A deposit is still returned only once the lease's last day has passed, so tenants who
+  left early, their lease running on, may be due theirs before the PMS lets staff record it: end
+  the lease on the day they left, or the deadline shows late.
 - Staff keep a receipt or invoice for each fee a deposit keeps (one of the lease's documents,
   linked to the fee), before or after the return; a fee over $125 with none on file is marked.
 - Each tenant's statement is a letter on the company's letterhead to their forwarding address
@@ -371,10 +381,22 @@ did not resolve from the container, so no statute was read in full.
   in; the tenant downloads their own in the portal.
 - The PMS returns nothing by itself and decides nothing a state leaves to the landlord.
 
+**Commercial leases.** Residential deposit statutes govern residential tenancies; in most states
+they don't reach a commercial lease, whose deposit is returned as the lease's own terms say (a
+general reading of how the statutes are framed, not checked state by state: NOT VERIFIED per
+state; some states have commercial deposit rules of their own, none of them built in). So a
+property's use is residential or commercial from a day, set on its page, and a lease is commercial
+when its property is on the lease's last day. A commercial lease carries its own deposit return
+days from its terms, set as the lease is added or on its page: its deposit is due back that many
+days after its last day, whatever day the tenants left. One with none on file keeps the strictest
+residential rule, from its last day, and says so. The PMS keeps the commercial deposit in trust as
+it keeps every deposit.
+
 **Left to the company.** Its state's own deadline when it is longer, and mailing the letter where
 its state asks for mail (the PMS emails it, which not every state counts); Florida's notice of a
 claim, which the company can write as a notice template and send from the lease; any state's own
-required wording; photos taken at move-in.
+required wording; photos taken at move-in; whether a lease it marks commercial is commercial under
+its state's law, and any commercial deposit rule its state has.
 
 ### Interest on security deposits (migration 0122)
 
