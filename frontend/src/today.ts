@@ -58,6 +58,17 @@ export type Today = {
   rent_not_posted?: RentNotPosted | null;
   // Autopays stopped because the company's payments account changed (docs/edge-cases.md P-065).
   autopays_moved?: AutopayMoved[];
+  // Card disputes open for part of a payment: only that part came off the books (P-167).
+  part_disputes?: PartDispute[];
+};
+export type PartDispute = {
+  payment_id: string;
+  lease_id: string | null;
+  owner_id: string | null;
+  memo: string;
+  disputed: string;
+  paid: string;
+  opened_on: string;
 };
 export type AutopayMoved = { lease_id: string; property: string; unit: string; tenant: string; stopped_on: string };
 type RentNotPosted = { last_posted_on: string | null; waiting_since: string };
@@ -339,6 +350,15 @@ export function attentionRows(today: Today): AttentionRow[] {
         + " they were emailed to set it up again",
       due: moved.stopped_on,
       action: go("Open lease", `/leases/${moved.lease_id}`),
+    })),
+    ...(today.part_disputes ?? []).map((dispute) => ({
+      key: `part-dispute:${dispute.payment_id}`, what: "Dispute for part of a payment",
+      line: `${dispute.memo} · ${money(dispute.disputed)} of ${money(dispute.paid)} in dispute:`
+        + " only that part came off the books; the rest stays",
+      due: dispute.opened_on,
+      action: dispute.lease_id !== null
+        ? go("Open lease", `/leases/${dispute.lease_id}`)
+        : go("Open owner", `/owners/${dispute.owner_id ?? ""}`),
     })),
     ...(today.drafts_waiting ?? []).map((draft) => ({
       key: `draft:${draft.id}`, what: "Draft", line: `${draft.what} (from ${draft.key})`,

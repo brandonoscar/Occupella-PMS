@@ -38,7 +38,11 @@ export type PaymentSettings = {
 };
 // Through Stripe Connect (src/pms/api/disputes.py): a card dispute's fee the company's fee account
 // can't cover yet, or a dispute won whose payment the books refuse for now (a payment hold).
-export type WaitingWhat = "payment" | "return" | "partner fee" | "fee refund" | "no word" | "dispute fee" | "dispute won";
+// A refund that succeeded (src/pms/api/refunds.py): not in the books yet, or the tenant's processing
+// fee of it the company's fee account can't give back yet.
+export type WaitingWhat =
+  | "payment" | "return" | "partner fee" | "fee refund" | "no word" | "dispute fee" | "dispute won"
+  | "refund" | "refund fee";
 export type Waiting = {
   payment_id: string;
   // A tenant's payment's lease, or the owner of an owner's payment (src/pms/api/owner_payments.py).
@@ -61,6 +65,8 @@ export type Waiting = {
   // A return its owners' accounts can't take: what they are short together, which the company may
   // cover from its own money, the owner owing it back (docs/edge-cases.md M-060).
   owner_short?: string | null;
+  // The refund waiting, for what "refund" and "refund fee".
+  refund_id?: string | null;
 };
 
 export const PAYMENT_SETTINGS = "/api/payments/settings";
@@ -120,6 +126,12 @@ export function waitingLine(item: Waiting): string {
       return owners
         ? "The dispute was won and the money came back, not in the owner's account yet: the books refused it"
         : "The dispute was won and the money came back, not on the lease yet: the lease is on a payment hold, or the books refused it";
+    case "refund":
+      return owners
+        ? "Refunded to the owner, not taken out of their account yet: it holds too little"
+        : "Refunded to the tenant, not in the books yet: the owner's account holds too little";
+    case "refund fee":
+      return `The tenant's ${money(item.company_owes)} processing fee was refunded; the company's fee account holds ${money(item.company_holds)}`;
     case "no word":
       return `Started online ${usDate(item.started_on ?? null)}, and the payments partner hasn't said since whether the bank paid:`
         + " look it up there. Its report brings it into the books; don't record it by hand.";

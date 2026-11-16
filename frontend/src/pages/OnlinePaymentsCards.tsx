@@ -125,7 +125,7 @@ export function OnlinePaymentsWaiting({ refresh }: { refresh: number }) {
       <Notice tone="error">{error}</Notice>
       <ul className="flex flex-col divide-y divide-line text-base" aria-label="Online payments waiting">
         {items.map((item) => (
-          <li key={`${item.payment_id}-${item.what}`} className="flex flex-wrap items-center justify-between gap-2 py-2">
+          <li key={`${item.payment_id}-${item.what}-${item.refund_id ?? ""}`} className="flex flex-wrap items-center justify-between gap-2 py-2">
             <span>
               {item.memo} · {money(item.amount)}
               <span className="block text-sm text-ink-muted">{waitingLine(item)}</span>
@@ -165,6 +165,29 @@ export function OnlinePaymentsWaiting({ refresh }: { refresh: number }) {
                   : `Record that ${money(item.amount)} for ${item.memo} came back? The payment comes off the lease, and the property's NSF fee, if any, is charged.`}
                 onConfirm={() => record(`/api/payments/${item.payment_id}/record`, {},
                 () => "Recorded what came back.")}>Try again</AskFirst>
+            )}
+            {item.what === "refund" && (
+              <AskFirst variant="secondary"
+                says="Books the refund if the owner's balance now covers it: it comes back out of their account."
+                question={`Book the ${money(item.amount)} refund for ${item.memo}? The payments partner already sent it back.`}
+                onConfirm={() => record(`/api/payments/${item.payment_id}/record`, {},
+                  () => "Booked what was refunded.")}>Try again</AskFirst>
+            )}
+            {item.what === "refund" && item.owner_id === null && item.owner_short && (
+              <span className="flex w-full flex-wrap items-center justify-end gap-2">
+                <span className="text-sm text-ink">{shortLine(item.owner_short)}</span>
+                <Button variant="secondary"
+                  says="The company's own money goes into trust for the owner's shortfall, and the owner owes it back."
+                  onClick={() => ask(
+                    `Cover the owner's ${money(item.owner_short ?? "0")} shortfall with the company's own money and book the ${money(item.amount)} refund?`
+                      + " This records the company's deposit into trust; make it at the bank yourself. The owner owes it back.",
+                    () => record(`/api/payments/${item.payment_id}/record`,
+                      { cover_shortfall: true, request_id: requestId() },
+                      () => `Covered the owner's ${money(item.owner_short ?? "0")} shortfall and booked the refund.`),
+                    `Cover ${money(item.owner_short ?? "0")} and book`)}>
+                  Cover the refund's shortfall
+                </Button>
+              </span>
             )}
             {item.what === "return" && item.owner_id === null && item.owner_short && (
               <span className="flex w-full flex-wrap items-center justify-end gap-2">

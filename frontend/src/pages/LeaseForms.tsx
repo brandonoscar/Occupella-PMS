@@ -37,6 +37,7 @@ import type { Named, Portfolio } from "../setup";
 import { ChargeTypeSelect, useChargeTypes } from "./ChargeTypes";
 import { latest } from "../latest";
 import { withBase } from "../base";
+import { RefundForm, RefundLines } from "./RefundForm";
 
 // The forms of a lease's rent work (pages/LeasePage.tsx), each one thing recorded: a payment, a
 // fee or credit, one every month, a new rent, a deposit; and a payment's row, which can bounce,
@@ -48,9 +49,13 @@ export type Recorder = <T>(path: string, body: object, done: (answer: T) => stri
 // amount, before it is recorded, since it moves the money back and charges the property's NSF fee.
 // One the owner's account can't take back (docs/edge-cases.md M-060) says how much it is short;
 // recording it then has the company cover that from its own money, the owner owing it back, once
-// staff confirm a question naming both amounts.
+// staff confirm a question naming both amounts. A payment that came in online is refunded from the
+// same menu (Refund, src/pms/api/refunds.py), all or part, and lists its refunds.
 export function PaymentRow({ payment, record }: { payment: RentLease["payments"][number]; record: Recorder }) {
   const [asking, setAsking] = useState(false);
+  const [refunding, setRefunding] = useState(false);
+  const refund = payment.refund ?? null;
+  const refundable = refund !== null && refund.left !== "0.00";
   const [on, setOn] = useState(companyDay());
   const [coverId] = useState(requestId);
   const { ask, prompt } = useConfirm();
@@ -68,6 +73,7 @@ export function PaymentRow({ payment, record }: { payment: RentLease["payments"]
           </span>
         )}
         {payment.note && <span className="block text-sm text-ink-muted">{`Note: ${payment.note}`}</span>}
+        {refund && <RefundLines refundable={refund} />}
         <span className="flex flex-wrap gap-3">
           <a href={withBase(`/api/rent/payments/${encodeURIComponent(payment.transfer_id)}/receipt`)}
             className="text-sm text-iris hover:text-iris-hover hover:underline">Receipt (PDF)</a>
@@ -81,6 +87,14 @@ export function PaymentRow({ payment, record }: { payment: RentLease["payments"]
       <td className="text-right">
         {payment.bounced ? (
           <Badge tone="danger">Bounced</Badge>
+        ) : refunding && refund ? (
+          <div className="flex flex-col items-end gap-2">
+            <RefundForm refundable={refund} paid={payment.amount} owner={false} record={record}
+              onDone={() => setRefunding(false)} />
+            <Button type="button" variant="ghost" size="sm" onClick={() => setRefunding(false)}>
+              Cancel
+            </Button>
+          </div>
         ) : asking ? (
           <Form
             className="flex flex-wrap items-center justify-end gap-2"
@@ -117,7 +131,10 @@ export function PaymentRow({ payment, record }: { payment: RentLease["payments"]
           </Form>
         ) : (
           <RowMenu label={`${usDate(payment.received_on)} payment of ${money(payment.amount)}`}
-            actions={[{ label: "It bounced", danger: true, onSelect: () => setAsking(true) }]} />
+            actions={[
+              { label: "It bounced", danger: true, onSelect: () => setAsking(true) },
+              ...(refundable ? [{ label: "Refund", danger: true, onSelect: () => setRefunding(true) }] : []),
+            ]} />
         )}
       </td>
     </tr>

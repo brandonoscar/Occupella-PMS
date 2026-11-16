@@ -42,6 +42,7 @@ import { STAFF_NAV } from "./staffNav";
 import type { Recorder } from "./useRecord";
 import { useRecord } from "./useRecord";
 import { HistoryCard } from "./HistoryCard";
+import { OwnerPaidOnlineCard } from "./RefundForm";
 import { withBase } from "../base";
 
 const LINK = "font-medium text-iris hover:text-iris-hover hover:underline";
@@ -365,6 +366,7 @@ function OwnerFinancials({ owner, refresh }: { owner: Owner; refresh: () => void
       {!adding && <Notice tone="error">{refused}</Notice>}
       <Notice tone="error">{error}</Notice>
       {statement && <StatementView grouped={group(statement)} />}
+      <OwnerPaidOnlineCard ownerId={owner.id} runs={runs} record={record} />
       {adding === "contribution" && (
         <SidePanel title="Record contribution" onClose={() => setAdding(null)}>
           <ContributionForm owner={owner} record={recordThenClose} />

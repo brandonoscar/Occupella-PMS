@@ -235,6 +235,8 @@ export type LeaseDetail = RentLease & {
 
 export type LedgerKind =
   | "rent" | "recurring" | "late fee" | "NSF fee" | "fee" | "credit" | "payment" | "bounced payment"
+  // What a refund of a payment online gave back of the charges it paid (src/pms/api/refunds.py).
+  | "refund"
   // A line that changes no balance: a deposit the owner holds, outside trust, and what became of it.
   | "memo";
 export const LEDGER_KIND: Record<LedgerKind, string> = {
@@ -246,6 +248,7 @@ export const LEDGER_KIND: Record<LedgerKind, string> = {
   credit: "Credit",
   payment: "Payment",
   "bounced payment": "Bounced payment",
+  refund: "Refund",
   memo: "Memo",
 };
 export type LedgerLine = {

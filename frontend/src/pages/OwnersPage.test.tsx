@@ -87,6 +87,8 @@ function server(answers: Record<string, unknown> = {}, refuse: Record<string, st
         : path === "/api/payouts/draw-day" ? { draw_day: null, changed_at: null, changed_by: null }
         : path.startsWith("/api/owners/o1/statement") ? STATEMENT
         : path.startsWith("/api/documents") ? NO_FILES
+        // What the owner paid in online, to refund (src/pms/api/refunds.py): nothing here.
+        : path.startsWith("/api/payments/refunds/owners/") ? []
         : ROWS;
       return new Response(JSON.stringify(read), { status: 200 });
     }
@@ -377,7 +379,7 @@ describe("OwnerPage", () => {
     vi.stubGlobal("fetch", vi.fn(async (path: string) =>
       path.includes("/statement")
         ? new Response(JSON.stringify({ detail: "Pick an end date on or after the start date." }), { status: 422 })
-        : new Response(JSON.stringify(OWNER), { status: 200 })));
+        : new Response(JSON.stringify(path.includes("/refunds/") ? [] : OWNER), { status: 200 })));
     render(<OwnerPage me={ME} id="o1" />);
     fireEvent.click(await screen.findByRole("tab", { name: "Financials" }));
     expect((await screen.findByRole("alert")).textContent).toBe("Pick an end date on or after the start date.");

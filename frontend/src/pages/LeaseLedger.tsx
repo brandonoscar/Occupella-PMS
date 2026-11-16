@@ -150,7 +150,7 @@ export function LedgerTab({ lease, runs, record }: { lease: LeaseDetail; runs: n
         )}
       </Card>
       {open !== null && (
-        <SidePanel title={LEDGER_TITLE[open.charge_id !== null ? "charge" : open.kind === "bounced payment" ? "bounce" : "payment"]}
+        <SidePanel title={LEDGER_TITLE[open.charge_id !== null ? "charge" : open.kind === "bounced payment" ? "bounce" : open.kind === "refund" ? "refund" : "payment"]}
           onClose={() => setOpen(null)}>
           <LedgerItem line={open} lease={lease} record={recordThenClose} />
         </SidePanel>
@@ -159,7 +159,7 @@ export function LedgerTab({ lease, runs, record }: { lease: LeaseDetail; runs: n
   );
 }
 
-const LEDGER_TITLE = { charge: "Charge", payment: "Payment", bounce: "Bounced payment" } as const;
+const LEDGER_TITLE = { charge: "Charge", payment: "Payment", bounce: "Bounced payment", refund: "Refund" } as const;
 
 // What a ledger line opens: its charge, with what is still open of it and Waive; or its payment
 // (a bounce's: the payment that bounced), with its receipt and It bounced.
@@ -199,6 +199,11 @@ function LedgerItem({ line, lease, record }: { line: LedgerLine; lease: LeaseDet
       {line.kind === "bounced payment" && (
         <p className="text-base">
           {`This payment bounced: ${money((line.paid ?? "").replace(/^-/, ""))} came back on ${usDate(line.on)}.`}
+        </p>
+      )}
+      {line.kind === "refund" && (
+        <p className="text-base">
+          {`Refunded: ${money((line.paid ?? "").replace(/^-/, ""))} of what this payment paid went back on ${usDate(line.on)}, so it is owed again.`}
         </p>
       )}
       <table className="w-full text-base" aria-label="The payment">

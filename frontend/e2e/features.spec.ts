@@ -5637,6 +5637,77 @@ test("an owner adds money to a property's account online once the company takes 
 });
 
 
+test("staff refund a tenant's payment online in part from the lease's ledger and an owner's from their Financials, and the books move once the partner says it went through", async ({
+  browser,
+  page,
+}) => {
+  const people = seed.features["refunds"]!;
+  await joinAsStaff(page, people.manager);
+  await page.goto("/settings/setup");
+  const card = part(page, "Online payments");
+  await card.getByRole("button", { name: "Edit online payments" }).click();
+  const settings = page.getByRole("dialog", { name: "Online payments" });
+  await settings.getByLabel("Tenants and owners may pay online").check();
+  await settings.getByRole("button", { name: "Save" }).click();
+  await expect(card.getByTestId("online-payments")).toHaveText(
+    "On: tenants and owners pay by bank for free, and the company pays the processing fee.",
+  );
+
+  // The tenant pays $100.00 online; nothing is owed, so it is held as prepaid rent.
+  const tenant = await (await browser.newContext()).newPage();
+  await joinPortal(tenant, people.taylor);
+  await portalSection(tenant, "Payments");
+  const pay = part(tenant, "Pay online");
+  await pay.getByLabel("Amount").fill("100.00");
+  await pay.getByRole("button", { name: "Pay online" }).click();
+  await expect(tenant.getByTestId("fake-total")).toHaveText("$100.00");
+  await tenant.getByRole("button", { name: "The bank paid it" }).click();
+  await expect(tenant.getByText("Paid", { exact: true })).toBeVisible();
+  await tenant.close();
+
+  // Staff refund $40.00 of it from the lease's ledger, once they confirm the amount: the test
+  // partner refunds it at once, and the books move.
+  await openLease(page, "Cedar House, House");
+  await leaseTab(page, "Ledger");
+  const received = part(page, "Payments received");
+  const online = received.getByRole("row", { name: /Paid online/ }).first();
+  await online.getByRole("button", { name: /^Actions for / }).click();
+  await page.getByRole("menuitem", { name: "Refund" }).click();
+  await expect(online).toContainText("Left to refund: $100.00 of $100.00");
+  await online.getByLabel("Amount to refund").fill("40.00");
+  await online.getByRole("button", { name: /^Refund \$40\.00/ }).click();
+  const asked = page.getByRole("alertdialog");
+  await expect(asked).toContainText("Refund $40.00 of the $100.00 payment?");
+  await asked.getByRole("button", { name: "Refund $40.00" }).click();
+  await expect(page.getByRole("main")).toContainText("Refunded $40.00: it is in the books.");
+  await expect(received.getByRole("row", { name: /Paid online/ }).first()).toContainText(/Refund of \$40\.00 asked .*: refunded/);
+
+  // The owner pays $125.00 into Birch Flats online, and staff refund it all from their Financials.
+  const owner = await (await browser.newContext()).newPage();
+  await joinPortal(owner, people.owner_a);
+  const add = part(owner, "Add money");
+  await add.getByLabel("Property").selectOption({ label: "Birch Flats" });
+  await add.getByLabel("Amount").fill("125.00");
+  await add.getByRole("button", { name: "Pay by bank" }).click();
+  await expect(owner.getByTestId("fake-total")).toHaveText("$125.00");
+  await owner.getByRole("button", { name: "The bank paid it" }).click();
+  await expect(owner.getByText("Paid", { exact: true })).toBeVisible();
+  await owner.close();
+  await openOwner(page, "Demo Owner A");
+  await page.getByRole("tab", { name: "Financials", exact: true }).click();
+  const paidIn = part(page, "Paid in online");
+  await expect(paidIn).toContainText("Birch Flats · $125.00");
+  await paidIn.getByRole("button", { name: "Refund", exact: true }).click();
+  const panel = page.getByRole("dialog", { name: "Refund" });
+  await panel.getByRole("button", { name: /^Refund \$125\.00/ }).click();
+  await expect(page.getByRole("alertdialog")).toContainText("It comes back out of the owner's account.");
+  await page.getByRole("alertdialog").getByRole("button", { name: "Refund $125.00" }).click();
+  await expect(page.getByRole("main")).toContainText("Refunded $125.00: it is in the books.");
+  await expect(paidIn).toContainText(/Refund of \$125\.00 asked .*: refunded/);
+  await expect(paidIn.getByRole("button", { name: "Refund", exact: true })).toHaveCount(0);
+});
+
+
 test("a tenant sets up autopay, saves a bank account and turns it off, Run rent now starts a payment, the bank pays it, and staff turn it off", async ({
   browser,
   page,

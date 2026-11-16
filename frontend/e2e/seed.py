@@ -679,6 +679,7 @@ FEATURES = (
     "unit-details",
     "online-payments",
     "owners-pay-online",
+    "refunds",
     "autopay",
     "payouts",
     "receive-payment",

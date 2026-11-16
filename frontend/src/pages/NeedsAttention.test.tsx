@@ -151,6 +151,12 @@ describe("Dashboard", () => {
         term_ended_on: "2026-10-10", rolled_on: "2026-10-11" }],
       autopays_moved: [{ lease_id: "l6", property: "Property 2", unit: "Unit 1", tenant: "Tenant 2",
         stopped_on: "2026-10-12" }],
+      part_disputes: [
+        { payment_id: "pd1", lease_id: "l7", owner_id: null, memo: "Tenant 3, Property 1 Unit 2",
+          disputed: "300.00", paid: "1250.00", opened_on: "2026-10-12" },
+        { payment_id: "pd2", lease_id: null, owner_id: "o4", memo: "Owner 4 / Property 4",
+          disputed: "50.00", paid: "400.00", opened_on: "2026-10-12" },
+      ],
     });
     render(<DashboardPage me={ME} />);
 
@@ -169,7 +175,12 @@ describe("Dashboard", () => {
       "Deposit to receive": ["Open lease", "/leases/l4"],
       "Month to month": ["Open lease", "/leases/l5"],
       "Autopay stopped": ["Open lease", "/leases/l6"],
+      "Dispute for part of a payment": ["Open owner", "/owners/o4"],
     });
+    // P-167: only the disputed part came off the books.
+    expect(screen.getByText(
+      "Tenant 3, Property 1 Unit 2 · $300.00 of $1,250.00 in dispute: only that part came off the books; the rest stays",
+    )).toBeTruthy();
     // P-065: an autopay saved at the company's old payments account stopped by itself.
     expect(screen.getByText(
       "Tenant 2 · Property 2, Unit 1 · saved at the old payments account: they were emailed to set it up again",

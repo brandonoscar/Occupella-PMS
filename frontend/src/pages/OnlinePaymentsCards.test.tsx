@@ -124,6 +124,27 @@ describe("OnlinePaymentsWaiting", () => {
       expect(fetch.mock.calls.some(([path, init]) => path === "/api/payments/p6/record" && init?.method === "POST")).toBe(true));
   });
 
+  it("books a refund the owner's account couldn't take, or has the company cover what it is short", async () => {
+    const fetch = server([
+      { ...FEE, payment_id: "p7", refund_id: "r7", what: "refund", company_owes: null, amount: "200.00", owner_short: "120.00" },
+    ]);
+    render(<OnlinePaymentsWaiting refresh={0} />);
+    expect(await screen.findByText("Refunded to the tenant, not in the books yet: the owner's account holds too little")).toBeTruthy();
+    const posts = () => fetch.mock.calls.filter(([, init]) => init?.method === "POST");
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    const again = "Book the $200.00 refund for Morgan Demo, Birch Flats Unit A? The payments partner already sent it back.";
+    fireEvent.click(within(screen.getByRole("alertdialog", { name: again })).getByRole("button", { name: "Try again" }));
+    await vi.waitFor(() => expect(posts()).toHaveLength(1));
+    expect(JSON.parse(String(posts()[0]?.[1]?.body))).toEqual({});
+    fireEvent.click(screen.getByRole("button", { name: /^Cover the refund's shortfall/ }));
+    const dialog = screen.getByRole("alertdialog");
+    expect(dialog.textContent).toContain("Cover the owner's $120.00 shortfall with the company's own money and book the $200.00 refund?");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cover $120.00 and book" }));
+    await vi.waitFor(() => expect(posts()).toHaveLength(2));
+    expect(posts()[1]?.[0]).toBe("/api/payments/p7/record");
+    expect(JSON.parse(String(posts()[1]?.[1]?.body))).toMatchObject({ cover_shortfall: true });
+  });
+
   it("asks before recording an owner's payment again, never past a hold", async () => {
     const owners = { ...FEE, lease_id: null, owner_id: "o1", memo: "Demo Owner A / Birch Flats", company_owes: null };
     const fetch = server([
