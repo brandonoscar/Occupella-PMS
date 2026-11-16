@@ -6,6 +6,7 @@ import { Card, PageHeader, Shell } from "../components/Shell";
 import type { Dashboard } from "../dashboard";
 import { tiles } from "../dashboard";
 import type { Today } from "../today";
+import { serverNotes } from "../today";
 import type { GoLive } from "./GoLiveCard";
 import { GoLiveCard } from "./GoLiveCard";
 import { GoLink, NeedsAttention } from "./NeedsAttention";
@@ -50,6 +51,19 @@ export function DashboardPage({ me }: { me: Me }) {
             </li>
           ))}
         </ul>
+      )}
+      {today && serverNotes(today).length > 0 && (
+        // Admins only (the API sends these to no one else): what the server itself needs.
+        <Card title="For admins">
+          <ul aria-label="For admins" className="flex flex-col gap-2">
+            {serverNotes(today).map((note) => (
+              <li key={note.key} className="flex flex-wrap items-baseline gap-2 text-base text-ink">
+                <span>{note.text}</span>
+                {note.href && <GoLink href={note.href} className="font-medium text-iris hover:underline">Open Logins</GoLink>}
+              </li>
+            ))}
+          </ul>
+        </Card>
       )}
       <Card title="Needs attention">
         {today === null ? (

@@ -2,6 +2,7 @@
 import type { JournalEntry } from "./journal";
 import { entryTotal } from "./journal";
 import type { Application } from "./leasing";
+import type { InviteRequest } from "./logins";
 import { money, usDate, usDatesIn } from "./money";
 import type { Offer } from "./offers";
 import type { Bill, CompanyFees } from "./payables";
@@ -60,6 +61,11 @@ export type Today = {
   autopays_moved?: AutopayMoved[];
   // Card disputes open for part of a payment: only that part came off the books (P-167).
   part_disputes?: PartDispute[];
+  // Admins only: what the server itself needs. No good backup in over a day (H-031), proxies
+  // PMS_TRUSTED_PROXIES doesn't name (H-067), staff invites waiting for a second admin (U-015).
+  backup_stale?: BackupStale | null;
+  untrusted_proxies?: string[];
+  staff_invites_waiting?: InviteRequest[];
 };
 export type PartDispute = {
   payment_id: string;
@@ -70,6 +76,40 @@ export type PartDispute = {
   paid: string;
   opened_on: string;
 };
+export type BackupStale = { last_good_at: string | null; failed: string | null };
+export type ServerNote = { key: string; text: string; href?: string };
+
+// What the server needs of an admin, in words, each with where it is fixed.
+export function serverNotes(today: Today): ServerNote[] {
+  const notes: ServerNote[] = [];
+  const stale = today.backup_stale;
+  if (stale) {
+    notes.push({
+      key: "backup",
+      text: "The books haven't been backed up in over a day: "
+        + (stale.last_good_at ? `the last good backup finished ${usDate(stale.last_good_at.slice(0, 10))}.` : "no backup has worked yet.")
+        + (stale.failed ? ` The latest one said: ${stale.failed.replace(/\.?$/, ".")}` : "")
+        + " Whoever runs the server looks at the backup service's log (docker compose logs backup).",
+    });
+  }
+  for (const proxy of today.untrusted_proxies ?? []) {
+    notes.push({
+      key: `proxy ${proxy}`,
+      text: `Requests come through a proxy at ${proxy} that PMS_TRUSTED_PROXIES doesn't name, so every visitor`
+        + " behind it counts as that one address: one person's failed sign-ins lock out everyone. Whoever runs"
+        + " the server names it in PMS_TRUSTED_PROXIES and starts it again.",
+    });
+  }
+  for (const request of today.staff_invites_waiting ?? []) {
+    notes.push({
+      key: `invite ${request.id}`,
+      text: `${request.asked_by} asked to invite ${request.name} again: `
+        + (request.yours ? "another admin approves it on Logins." : "approve it on Logins."),
+      href: "/settings/logins",
+    });
+  }
+  return notes;
+}
 export type AutopayMoved = { lease_id: string; property: string; unit: string; tenant: string; stopped_on: string };
 type RentNotPosted = { last_posted_on: string | null; waiting_since: string };
 export type DraftWaiting = { id: string; what: string; key: string; made_at: string };

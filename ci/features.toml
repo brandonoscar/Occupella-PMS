@@ -20,7 +20,7 @@
 
 [[feature]]
 id = "logins"
-statement = "Staff invite a staff member (from the staff page), owner or tenant (from their own page) by email; the invite sets a password (and for staff an authenticator); people sign in and out; a wrong email or password is refused without saying which; Logins lists everyone's login by status, and an admin disables one for good from its row's menu, which signs it out. A tenant or an owner gives a phone as they set their password (kept as E.164, and as their contact phone) and says whether the company may text them, the box unchecked unless they check it; each answer is kept with the words shown and when. Staff are asked neither. On a server that holds one company, the sign-in page needs no link: it signs in to that company and names it; on a server with more, it names none and asks for the company's link."
+statement = "Staff invite a staff member (from the staff page), owner or tenant (from their own page) by email; the invite sets a password (and for staff an authenticator); people sign in and out; a wrong email or password is refused without saying which; Logins lists everyone's login by status, and an admin disables one from its row's menu, which signs it out. A tenant or an owner gives a phone as they set their password (kept as E.164, and as their contact phone) and says whether the company may text them, the box unchecked unless they check it; each answer is kept with the words shown and when. Staff are asked neither. On a server that holds one company, the sign-in page needs no link: it signs in to that company and names it; on a server with more, it names none and asks for the company's link."
 operations = [
   "GET /api/sign-in",
   "POST /api/invites",
@@ -39,6 +39,20 @@ browser = [
   "portal.spec.ts › staff enroll an authenticator, invite a tenant and see a repair through",
   "features.spec.ts › a tenant gives their phone at sign-up and says texts are OK, the box unchecked until they check it; staff see the phone on their page",
   "features.spec.ts › only staff holding a role do its work: an admin grants pay-out and adds staff, staff sign in again with their code, and a disabled login is signed out for good",
+]
+
+[[feature]]
+id = "login-safeguards"
+statement = "The founder's decisions of 11/15 (docs/edge-cases.md U-010, U-014, U-015, H-031, H-067): an admin brings a disabled login back from Logins, saying why, after which it takes a new invite and its old session and password stay dead; an invite to someone who signs in already is only emailed, never shown, and a staff member's waits for a second admin, who approves it from Logins (the Dashboard says so); a tenant that is a company signs in with a second login of its own, invited from the tenant's page, to the same lease; and the Dashboard tells admins when the books haven't been backed up in over a day and when a proxy the server doesn't trust sends X-Forwarded-For."
+operations = [
+  "POST /api/logins/{login_id}/enable",
+  "GET /api/invites/requests",
+  "POST /api/invites/requests/{request_id}/approve",
+]
+browser = [
+  "features.spec.ts › an admin brings a disabled login back, saying why; its old session stays ended and a new invite signs the tenant in again",
+  "features.spec.ts › inviting again a staff member who signs in waits for a second admin, who approves it from the Dashboard's note; its link is never shown",
+  "features.spec.ts › a company tenant signs in with a second login of its own, invited from the tenant's page, to the same lease",
 ]
 
 [[feature]]

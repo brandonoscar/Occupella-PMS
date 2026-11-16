@@ -6945,3 +6945,152 @@ test("staff make a property commercial with a lease's own deposit return days, a
     `The tenants left on ${us(left)}.`,
   );
 });
+
+test("an admin brings a disabled login back, saying why; its old session stays ended and a new invite signs the tenant in again", async ({
+  browser,
+  page,
+}) => {
+  const people = seed.features["logins-back"]!;
+  await joinAsStaff(page, people.manager);
+  const tenant = await (await browser.newContext()).newPage();
+  await joinPortal(tenant, people.taylor);
+
+  await settings(page, "Logins");
+  await chooseAction(page, "Taylor Demo", "Disable");
+  await expect(page.getByText("Taylor Demo's login is disabled; they are signed out.")).toBeVisible();
+  const row = page.getByRole("row", { name: "Taylor Demo", exact: true });
+  await expect(row.getByText("Disabled", { exact: true })).toBeVisible();
+
+  // Brought back from its row's menu, in a side panel that asks why.
+  await page.getByRole("button", { name: "Actions for Taylor Demo" }).click();
+  await page.getByRole("menuitem", { name: "Enable" }).click();
+  const panel = page.getByRole("dialog", { name: "Enable Taylor Demo's login" });
+  await expect(panel).toContainText("Their old password and sessions stay ended.");
+  await panel.getByLabel("Why it comes back").fill("Disabled by mistake");
+  await panel.getByRole("button", { name: "Enable login" }).click();
+  await expect(page.getByText("Taylor Demo's login is enabled. Send them a new invite to sign in.")).toBeVisible();
+  await expect(row.getByText("Invited", { exact: true })).toBeVisible();
+  await tenant.reload();
+  await expect(tenant.getByRole("heading", { name: "Sign in" })).toBeVisible();
+
+  // A new invite from their page, shown: nobody signs in with the login until it is used.
+  await section(page, "Tenants");
+  await page.getByRole("row", { name: "Taylor Demo", exact: true }).getByRole("link", { name: "Taylor Demo" }).click();
+  const portal = part(page, "Portal");
+  await portal.getByRole("button", { name: "Edit contact details" }).click();
+  const contact = page.getByRole("group", { name: "Contact details, Taylor Demo" });
+  await contact.getByLabel("Email").fill(people.emails.taylor!);
+  await contact.getByRole("button", { name: "Save contact details" }).click();
+  await portal.getByRole("button", { name: "Send a new invite" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Send invite" }).click();
+  const link = await portal.getByLabel("Invite link, Taylor Demo").inputValue();
+  await joinPortal(tenant, link.split("#")[1]!);
+  await tenant.close();
+  await page.reload();
+  await expect(part(page, "Portal")).toContainText(`Signs in as ${people.emails.taylor}`);
+  await expect(part(page, "Portal")).toContainText("Active");
+});
+
+test("inviting again a staff member who signs in waits for a second admin, who approves it from the Dashboard's note; its link is never shown", async ({
+  browser,
+  page,
+}) => {
+  const people = seed.features["staff-reinvite"]!;
+  await joinAsStaff(page, people.manager);
+  const other = await (await browser.newContext()).newPage();
+  await joinAsStaff(other, people.bookkeeper);
+
+  // The manager makes the bookkeeper an admin, and adds the trust account's broker.
+  await settings(page, "Staff and roles");
+  await page.getByRole("checkbox", { name: "Demo Bookkeeper: Admin" }).click();
+  await expect(page.getByRole("checkbox", { name: "Demo Bookkeeper: Admin" })).toBeChecked();
+  await page.getByLabel("Name").fill("Demo Broker");
+  await page.getByRole("button", { name: "Add" }).click();
+  const brokerRow = page.getByRole("row").filter({ has: page.getByRole("checkbox", { name: "Demo Broker: Admin" }) });
+  await brokerRow.getByRole("button", { name: "Invite" }).click();
+  const first = page.getByRole("dialog", { name: "Invite Demo Broker" });
+  await first.getByLabel("Email to sign in with").fill("demo.broker@example.com");
+  await first.getByRole("button", { name: "Invite to sign in" }).click();
+  const link = await first.getByLabel("Invite link, Demo Broker").inputValue();
+  await first.getByRole("button", { name: "Close" }).click();
+  const broker = await (await browser.newContext()).newPage();
+  await joinAsStaff(broker, link.split("#")[1]!);
+  await broker.close();
+
+  // The broker lost their authenticator: the manager asks to invite them again. It waits.
+  await page.reload();
+  await brokerRow.getByRole("button", { name: "Invite" }).click();
+  const again = page.getByRole("dialog", { name: "Invite Demo Broker" });
+  await again.getByRole("button", { name: "Send a new invite" }).click();
+  await expect(again.getByText(
+    "Demo Broker signs in already, so another admin approves first, on Settings, Logins. Then it's emailed to demo.broker@example.com.",
+  )).toBeVisible();
+  await expect(again.getByLabel("Invite link, Demo Broker")).toHaveCount(0);
+  await again.getByRole("button", { name: "Close" }).click();
+  await settings(page, "Logins");
+  const waiting = page.getByRole("list", { name: "Invites waiting for a second admin" });
+  await expect(waiting.getByRole("listitem", { name: "Demo Broker" })).toContainText("Another admin approves it.");
+
+  // The other admin's Dashboard says so, with the server's own needs: its backups stopped.
+  await other.goto("/");
+  const notes = other.getByRole("list", { name: "For admins" });
+  await expect(notes).toContainText("Demo Manager asked to invite Demo Broker again: approve it on Logins.");
+  await expect(notes).toContainText("The books haven't been backed up in over a day");
+  await notes.getByRole("link", { name: "Open Logins" }).click();
+  const theirs = other.getByRole("list", { name: "Invites waiting for a second admin" }).getByRole("listitem", { name: "Demo Broker" });
+  await theirs.getByRole("button", { name: "Approve" }).click();
+  await expect(other.getByRole("alertdialog")).toContainText("Email Demo Broker a new invite at demo.broker@example.com?");
+  await other.getByRole("alertdialog").getByRole("button", { name: "Approve and email" }).click();
+  await expect(other.getByText(
+    "Invite emailed to demo.broker@example.com. Demo Broker signs in already, so its link isn't shown.",
+  )).toBeVisible();
+  await expect(other.getByRole("list", { name: "Invites waiting for a second admin" })).toHaveCount(0);
+
+  // A proxy the server doesn't trust (no PMS_TRUSTED_PROXIES here) is named to admins too.
+  await other.request.get("/api/me", { headers: { "X-Forwarded-For": "198.51.100.7" } });
+  await other.goto("/");
+  await expect(other.getByRole("list", { name: "For admins" })).toContainText("PMS_TRUSTED_PROXIES doesn't name");
+  await other.close();
+});
+
+test("a company tenant signs in with a second login of its own, invited from the tenant's page, to the same lease", async ({
+  browser,
+  page,
+}) => {
+  const people = seed.features["company-logins"]!;
+  await joinAsStaff(page, people.manager);
+  const ap = await (await browser.newContext()).newPage();
+  await joinPortal(ap, people.drew);
+  await expect(ap.getByRole("img", { name: /^Drew Sample, / })).toBeVisible();
+
+  await section(page, "Tenants");
+  await page.getByRole("row", { name: "Drew Sample", exact: true }).getByRole("link", { name: "Drew Sample" }).click();
+  const portal = part(page, "Portal");
+  await expect(portal).toContainText(`Signs in as ${people.emails.drew}`);
+  await portal.getByLabel("Email for another login").fill("drew.facilities@example.com");
+  await portal.getByRole("button", { name: "Invite another login" }).click();
+  const ask = page.getByRole("alertdialog");
+  await expect(ask).toContainText("Invite drew.facilities@example.com to sign in for Drew Sample too?");
+  await ask.getByRole("button", { name: "Send invite" }).click();
+  await expect(portal).toContainText("Invite emailed to drew.facilities@example.com.");
+  const link = await portal.getByLabel("Invite link, Drew Sample").inputValue();
+
+  const facilities = await (await browser.newContext()).newPage();
+  await joinPortal(facilities, link.split("#")[1]!);
+  await expect(facilities.getByRole("img", { name: /^Drew Sample, / })).toBeVisible();
+  // Each login sees the tenant's own lease: Aspen Row's Unit 1, at its rent.
+  for (const login of [facilities, ap]) {
+    await portalSection(login, "Lease", "Your lease");
+    await expect(login.locator("main")).toContainText("Aspen Row");
+    await expect(login.locator("main")).toContainText("$1,180.00");
+  }
+  await facilities.close();
+  await ap.close();
+
+  await page.reload();
+  const logins = part(page, "Portal").getByRole("list", { name: "Portal logins" });
+  await expect(logins.getByRole("listitem")).toHaveText([
+    `ActiveSigns in as ${people.emails.drew}`,
+    "ActiveSigns in as drew.facilities@example.com",
+  ]);
+});

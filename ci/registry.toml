@@ -2020,6 +2020,28 @@ tests = [
 ]
 
 [[invariant]]
+id = "a-login-brought-back-takes-a-new-invite"
+statement = "A disabled login comes back only as an admin enables it, saying why (migration 20261116000500; docs/edge-cases.md U-010): its sessions stay ended, an invite made before it never opens, and its old password signs in no more; it signs in by password only while not disabled and once a password was accepted since it was last brought back (trust_login_in_use, a host's link counting too)."
+tests = [
+  "tests/properties/test_login_safeguards_properties.py::test_a_login_signs_in_only_with_a_password_set_since_it_was_last_brought_back",
+  "tests/test_login_safeguards.py::test_a_login_brought_back_signs_in_again_only_after_a_new_invite",
+  "tests/test_login_safeguards.py::test_a_disabled_login_comes_back_only_with_an_enabling_in_its_transaction",
+  "tests/api/test_login_safeguards_api.py::test_an_admin_brings_a_disabled_login_back_and_a_new_invite_signs_them_in",
+]
+
+[[invariant]]
+id = "no-invite-takes-over-a-login"
+statement = "An invite to a login that signs in already (a password or a host's link) is only emailed or handed to the host, never returned to staff, and refused while there is no email to send it; accepting it tells its person their password was changed (docs/edge-cases.md U-014). Inviting again a staff member who signs in takes a second admin: the invite stands only when it comes of another admin's approval than the one who asked, made by the approver, once (U-015)."
+tests = [
+  "tests/properties/test_login_safeguards_properties.py::test_a_staff_member_is_invited_again_only_on_another_admins_approval",
+  "tests/test_login_safeguards.py::test_an_admin_alone_cant_invite_again_a_staff_member_who_signs_in",
+  "tests/test_login_safeguards.py::test_another_admins_approval_lets_them_invite_once",
+  "tests/api/test_login_safeguards_api.py::test_an_invite_to_a_login_in_use_is_only_emailed_and_its_person_told_of_the_change",
+  "tests/api/test_login_safeguards_api.py::test_inviting_again_a_staff_member_who_signs_in_waits_for_another_admin",
+  "tests/api/test_host_invites.py::test_an_invite_to_a_login_the_host_signs_in_is_handed_over_never_shown",
+]
+
+[[invariant]]
 id = "a-companys-day-dates-its-money"
 statement = "A company's day (migration 20261104000900; the founder's review of 11/03, item 13) is the date in its own time zone, America/New_York until it picks another US zone or UTC in Company setup: never after UTC's day, at most one before it. Money is dated the company's day (a payment staff record, one the payments partner reports paid, a bill, a fee), its pages' today is that day, and its nightly run is for that day, once it has begun: rent paid at 9 pm Eastern on October 31 is on October's owner statement, never November's."
 tests = [

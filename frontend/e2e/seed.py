@@ -492,6 +492,7 @@ def main() -> None:
         seeded["features"]["drafts"]["ids"] = drafts_named(
             app, seeded["features"]["drafts"]["pmc_id"]
         )
+        backups_stopped(seeded["features"]["staff-reinvite"]["pmc_id"])
         # Year close: books as of this year's first day, so last year's November is approved and
         # its December waits for approval in each trust bank account, whatever the day today.
         seeded["features"]["year-close"] = feature_pmc(
@@ -751,6 +752,19 @@ def drafts_named(app: psycopg.Connection[Any], pmc_id: str) -> dict[str, str]:
     return {"drew": str(tenant), "aspen_row": str(prop)}
 
 
+def backups_stopped(pmc_id: str) -> None:
+    """The backup service's last good dump two days ago and a failure since (H-031), written as
+    the backup service writes them, as the database's owner: the Dashboard tells the admins."""
+    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as owner:
+        owner.execute(
+            "INSERT INTO trust_backup_runs (pmc_id, ok, detail, finished_at) VALUES"
+            " (%s, true, 'pms-synthetic.dump, made and read back', now() - interval '50 hours'),"
+            " (%s, false, 'the backup failed: its reason is in the backup service''s log',"
+            "  now() - interval '2 hours')",
+            (pmc_id, pmc_id),
+        )
+
+
 # The feature tests (frontend/e2e/features.spec.ts), each on a demo PMC of its own.
 FEATURES = (
     "rent",
@@ -854,6 +868,9 @@ FEATURES = (
     "time-zone",
     "portal-two-step",
     "commercial-leases",
+    "logins-back",
+    "staff-reinvite",
+    "company-logins",
 )
 
 
