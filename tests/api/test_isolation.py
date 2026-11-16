@@ -245,6 +245,7 @@ PATH_IDS = {
     "staff_id": "staff",
     "group_id": "group",
     "bank_account_id": "bank",
+    "bank_id": "bank",
     "bill_id": "bill",
     "work_order_id": "work order",
     "document_id": "document",
@@ -614,6 +615,8 @@ TEXT = {
     "postal_code": "12345",
     "zip": "12345",
     "content_type": "application/pdf",
+    # The last four of a trust bank account's number, or of the bank Stripe pays out to.
+    "last4": "4321",
     "content_base64": base64.b64encode(PDF).decode(),
     "document_base64": base64.b64encode(PDF).decode(),
     "drawing_base64": base64.b64encode(PNG).decode(),
