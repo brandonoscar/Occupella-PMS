@@ -1222,7 +1222,11 @@ BEGIN
         WHERE c.lease_id = p_lease_id AND tr.event_at < v_cutoff
         GROUP BY tr.id, tr.event_at, tr.metadata
         UNION ALL
-        SELECT (tr.event_at AT TIME ZONE 'UTC')::date, 3, tr.event_at, tr.id, 'bounced payment',
+        -- What a payment gave back of the charges it paid: a bounce, or a refund (migration
+        -- 20261116000100), the money back to the tenant.
+        SELECT (tr.event_at AT TIME ZONE 'UTC')::date, 3, tr.event_at, tr.id,
+               CASE WHEN coalesce(tr.metadata ->> 'back_of', tr.metadata ->> 'kind')
+                         = 'payment refunded' THEN 'refund' ELSE 'bounced payment' END,
                tr.metadata ->> 'memo', 0, -sum(r.amount)
         FROM trust_payment_reversals AS r
         JOIN trust_charges AS c ON c.id = r.charge_id
@@ -1332,7 +1336,11 @@ BEGIN
         WHERE c.lease_id = p_lease_id AND tr.event_at < v_cutoff
         GROUP BY tr.id, tr.event_at, tr.metadata
         UNION ALL
-        SELECT (tr.event_at AT TIME ZONE 'UTC')::date, 3, tr.event_at, tr.id, 'bounced payment',
+        -- What a payment gave back of the charges it paid: a bounce, or a refund (migration
+        -- 20261116000100), the money back to the tenant.
+        SELECT (tr.event_at AT TIME ZONE 'UTC')::date, 3, tr.event_at, tr.id,
+               CASE WHEN coalesce(tr.metadata ->> 'back_of', tr.metadata ->> 'kind')
+                         = 'payment refunded' THEN 'refund' ELSE 'bounced payment' END,
                tr.metadata ->> 'memo', 0, -sum(r.amount)
         FROM trust_payment_reversals AS r
         JOIN trust_charges AS c ON c.id = r.charge_id
