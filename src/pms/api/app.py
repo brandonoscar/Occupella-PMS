@@ -927,10 +927,11 @@ def create_app(settings: Settings) -> FastAPI:
     @app.post("/api/invites/requests/{request_id}/approve", status_code=201)
     def approve_invite_request(request_id: UUID, session: Staff, conn: Conn) -> InviteLink:
         """Another admin approves: the invite is made and emailed to the staff member's own
-        address, never shown (U-015)."""
+        address, never shown (U-015). Another company's request reads as not found, whether or
+        not this server sends email."""
+        asked = staff_invites.approve(conn, session, request_id)
         if app.state.email is None:
             raise HTTPException(409, TAKEN_NO_EMAIL["staff"])
-        asked = staff_invites.approve(conn, session, request_id)
         approval = staff_invites.record_approval(conn, session, request_id)
         made = accounts.create_invite(
             conn,

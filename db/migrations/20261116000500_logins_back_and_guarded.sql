@@ -319,13 +319,15 @@ ALTER TABLE trust_emails ADD CONSTRAINT trust_emails_recipient_check CHECK (
             AND num_nonnulls(owner_id, vendor_id, staff_id) = 0
         WHEN 'autopay_stopped' THEN tenant_id IS NOT NULL AND lease_id IS NOT NULL
             AND autopay_id IS NOT NULL AND num_nonnulls(owner_id, vendor_id, staff_id) = 0
+        WHEN 'payment_refund' THEN tenant_id IS NOT NULL AND lease_id IS NOT NULL
+            AND refund_id IS NOT NULL AND num_nonnulls(owner_id, vendor_id, staff_id) = 0
         ELSE tenant_id IS NULL AND vendor_id IS NULL AND staff_id IS NULL
     END
     AND (kind = 'message') = (sent_by IS NOT NULL)
     AND (kind IN ('invite', 'password_reset', 'signing_request')) = needs_link
     AND (kind IN (
         'rent_reminder', 'late_notice', 'payment_receipt', 'deposit_statement', 'autopay_payment',
-        'autopay_stopped', 'autopay_not_sent'
+        'autopay_stopped', 'autopay_not_sent', 'payment_refund'
     )) = (lease_id IS NOT NULL)
     AND (kind = 'late_notice') = (charge_id IS NOT NULL)
     AND (kind IN ('rent_reminder', 'owner_statement', 'autopay_payment', 'autopay_not_sent'))
@@ -338,6 +340,7 @@ ALTER TABLE trust_emails ADD CONSTRAINT trust_emails_recipient_check CHECK (
     AND (kind = 'payment_receipt') = (transfer_id IS NOT NULL)
     AND (kind IN ('autopay_payment', 'autopay_stopped', 'autopay_not_sent'))
         = (autopay_id IS NOT NULL)
+    AND (kind = 'payment_refund') = (refund_id IS NOT NULL)
 ) NOT VALID;
 
 -- migrate:down
@@ -351,7 +354,7 @@ BEGIN
         OR EXISTS (SELECT 1 FROM trust_login_enablings)
         OR EXISTS (SELECT 1 FROM trust_staff_invite_requests)
     THEN
-        RAISE EXCEPTION 'logins brought back, guarded or shared by a tenant cannot be rolled back';
+        RAISE EXCEPTION 'refusing to undo logins brought back, guarded or shared by a tenant: some exist';
     END IF;
 END;
 $$;
@@ -407,13 +410,15 @@ ALTER TABLE trust_emails ADD CONSTRAINT trust_emails_recipient_check CHECK (
             AND num_nonnulls(owner_id, vendor_id, staff_id) = 0
         WHEN 'autopay_stopped' THEN tenant_id IS NOT NULL AND lease_id IS NOT NULL
             AND autopay_id IS NOT NULL AND num_nonnulls(owner_id, vendor_id, staff_id) = 0
+        WHEN 'payment_refund' THEN tenant_id IS NOT NULL AND lease_id IS NOT NULL
+            AND refund_id IS NOT NULL AND num_nonnulls(owner_id, vendor_id, staff_id) = 0
         ELSE tenant_id IS NULL AND vendor_id IS NULL AND staff_id IS NULL
     END
     AND (kind = 'message') = (sent_by IS NOT NULL)
     AND (kind IN ('invite', 'password_reset', 'signing_request')) = needs_link
     AND (kind IN (
         'rent_reminder', 'late_notice', 'payment_receipt', 'deposit_statement', 'autopay_payment',
-        'autopay_stopped', 'autopay_not_sent'
+        'autopay_stopped', 'autopay_not_sent', 'payment_refund'
     )) = (lease_id IS NOT NULL)
     AND (kind = 'late_notice') = (charge_id IS NOT NULL)
     AND (kind IN ('rent_reminder', 'owner_statement', 'autopay_payment', 'autopay_not_sent'))
@@ -426,6 +431,7 @@ ALTER TABLE trust_emails ADD CONSTRAINT trust_emails_recipient_check CHECK (
     AND (kind = 'payment_receipt') = (transfer_id IS NOT NULL)
     AND (kind IN ('autopay_payment', 'autopay_stopped', 'autopay_not_sent'))
         = (autopay_id IS NOT NULL)
+    AND (kind = 'payment_refund') = (refund_id IS NOT NULL)
 ) NOT VALID;
 
 -- squawk-ignore require-concurrent-index-deletion

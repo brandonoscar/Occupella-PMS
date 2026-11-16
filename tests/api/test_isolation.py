@@ -220,6 +220,18 @@ RECORDS = {
     "draft": _ONLY.format("trust_drafts"),
     # Made by fill_in: a webhook its events go to.
     "webhook": _ONLY.format("trust_event_subscriptions"),
+    # An owner's draw, and a bill's payment: payouts that may come back (migration
+    # 20261116000400).
+    "draw": "SELECT transfer_id FROM trust_owner_draws WHERE pmc_id = %(pmc)s"
+    " ORDER BY transfer_id LIMIT 1",
+    "bill payment": "SELECT transfer_id FROM trust_bill_payments"
+    " WHERE pmc_id = %(pmc)s AND step = 'paid' ORDER BY transfer_id LIMIT 1",
+    # The latest bank statement, the one that may be removed (migration 20261116000410).
+    "statement": "SELECT id FROM trust_bank_statements WHERE pmc_id = %(pmc)s"
+    " ORDER BY last_day DESC, id LIMIT 1",
+    # Made by fill_in: the manager asked to invite their own login again, waiting for another
+    # admin (migration 20261116000500).
+    "staff invite request": _ONLY.format("trust_staff_invite_requests"),
 }
 
 # A path parameter's record, by its name; then where one name means another record on a route.
@@ -272,6 +284,7 @@ PATH_IDS = {
     "type_id": "charge type",
     "receipt_id": "unapplied cash",
     "held_id": "owner-held deposit",
+    "statement_id": "statement",
 }
 ROUTE_PATH_IDS = {
     ("/api/payables/recurring/{recurring_id}/expense-account", "recurring_id"): "recurring bill",
@@ -293,6 +306,11 @@ ROUTE_PATH_IDS = {
     ("/api/messages/{about}/{person_id}", "person_id"): "tenant",
     ("/api/setup/expense-accounts/{account_id}/name", "account_id"): "expense account",
     ("/api/setup/expense-accounts/{account_id}/archive", "account_id"): "expense account",
+    ("/api/invites/requests/{request_id}/approve", "request_id"): "staff invite request",
+    ("/api/payouts/draws/{transfer_id}/returned", "transfer_id"): "draw",
+    ("/api/payouts/draws/{transfer_id}/void-check", "transfer_id"): "draw",
+    ("/api/payouts/bill-payments/{transfer_id}/returned", "transfer_id"): "bill payment",
+    ("/api/payouts/bill-payments/{transfer_id}/void-check", "transfer_id"): "bill payment",
 }
 # Path parameters that name no record, and what the route is sent.
 NOT_ID_PARAMS = {
@@ -350,6 +368,8 @@ ROUTE_BODY_IDS = {
     # A lease offer's text comes from a lease template.
     ("/api/leasing/applications/{application_id}/offer", "template_id"): "lease template",
     ("/api/leasing/leases/{lease_id}/renewal", "template_id"): "lease template",
+    # A refund is of a payment online.
+    ("/api/payments/refunds", "payment_id"): "online payment",
 }
 # Body fields that are no record's id, and why.
 NOT_ID_FIELDS = {
@@ -379,6 +399,8 @@ QUERY_IDS = {
     "account": "owner account",
     "about_id": "property",
     "bank_account_id": "bank",
+    "bill_id": "bill",
+    "run_id": "payout run",
 }
 ROUTE_QUERY_IDS = {
     ("/api/emails", "about_id"): "tenant",
@@ -1085,6 +1107,13 @@ def fill_in(client: TestClient, company: Company, conn: psycopg.Connection[Any])
     company.vendor_token = staff("POST", f"/api/vendors/{vendor}/link")["url"].split("#", 1)[1]
     staff("POST", f"/api/tax-ids/vendors/{vendor}", {"kind": "EIN", "number": "00-7654321"})
     staff("POST", "/api/ai/webhooks", {"url": "https://hooks.example.com/isolation"})
+    with conn.transaction():
+        conn.execute("SELECT set_config('trust.staff_id', %s, true)", (str(company.made.manager),))
+        conn.execute(
+            "INSERT INTO trust_staff_invite_requests (pmc_id, login_id, asked_by)"
+            " SELECT pmc_id, id, staff_id FROM trust_logins WHERE pmc_id = %s AND staff_id = %s",
+            (company.pmc_id, company.made.manager),
+        )
     secret = staff("POST", "/api/ai/keys", {"name": "Isolation key"})["secret"]
     client.cookies.clear()
     ok(

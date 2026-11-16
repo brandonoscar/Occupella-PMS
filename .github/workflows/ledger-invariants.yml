@@ -3,7 +3,7 @@ name: ledger-invariants
 # Property-based tests (Hypothesis): random sequences of postings against the ledger, with the
 # money invariants checked after every step. PRs: ci/thresholds.toml pr_examples per property.
 # Nightly: nightly_examples per property, each twice with a seed of its own; the tests rotate,
-# a part of them each night (ci/property-times.toml), shared out over 4 shards (8 jobs). Any
+# a part of them each night (ci/property-times.toml), shared out over 5 shards (10 jobs). Any
 # failing case is uploaded as an artifact (synthetic data only). Nightly also runs the timing
 # tests 50 times (two jobs of 25), the API fuzz deeper, the many-staff soak (tools/contention.py), five years of
 # a company's nights (tools/fast_forward.py) and the speed test (tools/speed.py).
@@ -104,14 +104,14 @@ jobs:
           retention-days: 14
 
   nightly:
-    name: properties (nightly, shard ${{ matrix.shard }}/4, seed ${{ matrix.seed }})
+    name: properties (nightly, shard ${{ matrix.shard }}/5, seed ${{ matrix.seed }})
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     # 3,000 examples cost far more than 15 times 200: Hypothesis starts small and grows its
     # examples, so 200 are mostly small ones. The audit property alone ran past 100 minutes
     # (2026-10-23, measured locally), and every nightly job from 10/11 to 10/23 was cancelled
     # at the old 90-minute limit with nothing checked. So the tests rotate: night n (days since
-    # 1970) runs part n mod rotations + 1, each part dealt into 4 shards by measured time
+    # 1970) runs part n mod rotations + 1, each part dealt into 5 shards by measured time
     # (ci/property-times.toml, which tests/tools/test_property_times.py checks fits), and every
     # property gets its full nightly run once a rotation. The step stops at job_minutes; this
     # limit only catches a hang in setup.
@@ -119,7 +119,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5]
         seed: [1, 2]
     services:
       postgres:
@@ -154,9 +154,9 @@ jobs:
       - name: Property tests (nightly profile, tonight's part, this job's shard and seed)
         env:
           HYPOTHESIS_PROFILE: nightly
-          # Tonight's part of the tests dealt into 4 shards by their measured seconds, longest
+          # Tonight's part of the tests dealt into 5 shards by their measured seconds, longest
           # first (tools/run_rules.py part_of).
-          PMS_TEST_SHARD: ${{ matrix.shard }}/4
+          PMS_TEST_SHARD: ${{ matrix.shard }}/5
           PMS_TEST_SHARD_TIMES: ci/property-times.toml
           ROTATION: ${{ inputs.rotation }}
           # A different seed per job and per night: the run id, the shard and the matrix seed.

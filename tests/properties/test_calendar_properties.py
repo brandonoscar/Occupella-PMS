@@ -61,7 +61,10 @@ def check(conn, steps):
                 standing[who] = None
             else:
                 conn.execute(
-                    f"UPDATE trust_logins SET disabled_at = now() WHERE {column} = %s",  # noqa: S608
+                    # As accounts.disable_login: a login disabled already stays as it was (an
+                    # admin's enabling alone moves it, migration 20261116000500).
+                    f"UPDATE trust_logins SET disabled_at = now() WHERE {column} = %s"  # noqa: S608
+                    " AND disabled_at IS NULL",
                     (person,),
                 )
                 disabled.add(who)

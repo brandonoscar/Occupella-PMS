@@ -47,7 +47,7 @@ SET LOCAL lock_timeout = '5s';
 DO $$
 BEGIN
     IF EXISTS (SELECT 1 FROM trust_admin_alerts WHERE kind = 'backup_failing') THEN
-        RAISE EXCEPTION 'admins were told of failed backups: that cannot be rolled back';
+        RAISE EXCEPTION 'refusing to undo backup alerts: admins were told of failed backups';
     END IF;
 END;
 $$;

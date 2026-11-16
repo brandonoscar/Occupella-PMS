@@ -765,7 +765,14 @@ class OwnerPaidOnline(Refundable):
 @router.get("/owners/{owner_id}")
 def owner_paid_online(session: Staff, conn: Conn, owner_id: UUID) -> list[OwnerPaidOnline]:
     """An owner's payments online in the books, newest first, each with what is left to refund
-    (their Financials)."""
+    (their Financials). Another company's owner reads as not found."""
+    if (
+        conn.execute(
+            "SELECT 1 FROM trust_owners WHERE pmc_id = %s AND id = %s", (session.pmc_id, owner_id)
+        ).fetchone()
+        is None
+    ):
+        raise HTTPException(404, "no such owner")
     found = []
     for payment_id, prop, created in conn.execute(
         "SELECT p.id, pr.display_name, p.created_at FROM trust_owner_online_payments AS p"
