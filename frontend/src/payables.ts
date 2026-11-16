@@ -228,6 +228,8 @@ export type OwnerMoney = {
   property_id: string;
   property: string;
   bank_account: string;
+  // The trust bank account it is held in.
+  bank_account_id?: string;
   balance: string;
   reserve: string;
   unpaid_bills: string;

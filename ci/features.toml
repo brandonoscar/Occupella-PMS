@@ -940,15 +940,16 @@ browser = [
 
 [[feature]]
 id = "unapplied-cash"
-statement = "Staff record money that came into an operating trust bank account and can't be matched yet as unapplied cash on Banking (who it seems to be from, how it came, the day and a memo), held in that account's unapplied cash account and listed oldest first with how long it has waited; they apply it, all or part, to a lease they find (it pays what the lease owes as Receive payment does, rent first, the rest prepaid rent, and its tenants get a receipt) or refund it after confirming the amount (a payout: disburse and the account's signers), never past what is left. Month-end isn't approved while any is held, and the three-way reconciliation shows it on a line of its own."
+statement = "Staff record money that came into an operating trust bank account and can't be matched yet as unapplied cash on Banking (who it seems to be from, how it came, the day and a memo), held in that account's unapplied cash account and listed oldest first with how long it has waited; they apply it, all or part, to a lease they find (it pays what the lease owes as Receive payment does, rent first, the rest prepaid rent, and its tenants get a receipt) refund it after confirming the amount (a payout: disburse and the account's signers), or, when it was an owner's money, record it after confirming the amount as that owner's contribution to a property account of theirs in the same trust bank account (owners' money work), never past what is left. Month-end isn't approved while any is held, and the three-way reconciliation shows it on a line of its own."
 operations = [
   "GET /api/unapplied",
   "POST /api/unapplied",
   "POST /api/unapplied/{receipt_id}/apply",
   "POST /api/unapplied/{receipt_id}/refund",
+  "POST /api/payables/contributions/unapplied/{receipt_id}",
 ]
 browser = [
-  "features.spec.ts › staff record money they can't match yet as unapplied cash, month-end waits for it, and they apply part to a lease and refund the rest",
+  "features.spec.ts › staff record money they can't match yet as unapplied cash, month-end waits for it, and they apply part to a lease, record part as an owner's money and refund the rest",
 ]
 
 [[feature]]

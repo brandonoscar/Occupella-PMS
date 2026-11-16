@@ -603,8 +603,9 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   `trust_prepare_bank_reconciliation`, `trust_approve_bank_reconciliation`,
   `trust_match_cutover_opening`, `trust_return_deposit`, `trust_pay_deposit_interest`, `trust_transfer_lease`, `trust_open_deposit_account`, `trust_propose_journal_entry`,
   `trust_post_journal_entry`, `trust_decline_journal_entry`, `trust_apply_assistance_payment`,
-  `trust_bill_back_utility`, `trust_refund_unapplied_cash`, `trust_cover_returned_payment`,
-  `trust_cover_take_back`, `trust_repay_company_advance` and `trust_close_year`, which run as the table owner (`trust_charge_rent_due`, `trust_enter_recurring_bills` and
+  `trust_bill_back_utility`, `trust_refund_unapplied_cash`, `trust_contribute_unapplied_cash`,
+  `trust_cover_returned_payment`, `trust_cover_take_back`,
+  `trust_repay_company_advance` and `trust_close_year`, which run as the table owner (`trust_charge_rent_due`, `trust_enter_recurring_bills` and
   `trust_run_rent` run with the app's own grants). It can't call pgledger's posting functions: every posting it makes goes through
   `trust_post_transfers`, which takes an idempotency key, unique per PMC, so it is safe to
   retry: the same key returns the original transfers, and a different posting under it is
@@ -1586,9 +1587,15 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   (`trust_unapplied_applications`: a payment `rent.record_payment` posts from the unapplied account
   as Receive payment does, rent first, the rest prepaid rent, its tenants emailed its receipt; it
   never bounces from the lease) or refund it (`trust_refund_unapplied_cash`: out through the cash,
-  a payout taking disburse and the account's signers, `trust_unapplied_refunds`), never past what
-  is left (`trust_unapplied_left`), each safe to retry, the two waiting for each other on the
-  receipt's lock (`unapplied.lock_receipt`). `trust_approve_bank_reconciliation` refuses
+  a payout taking disburse and the account's signers, `trust_unapplied_refunds`) or, when it was
+  an owner's money, record it as their contribution to one of their property accounts in the same
+  trust bank account (`trust_contribute_unapplied_cash`, migration 20261116000210, GitHub issue
+  #21: from the unapplied account into theirs, an owner contribution of its own kind,
+  `trust_owner_contributions` and `trust_unapplied_contributions`; `POST
+  /api/payables/contributions/unapplied/<receipt>`, area owners, as Record contribution: it raises
+  what may be drawn out to the owner and pays no tenant's charge; no disburse, nothing leaves
+  trust), never past what is left (`trust_unapplied_left`), each safe to retry, the three waiting
+  for each other on the receipt's lock (`unapplied.lock_receipt`). `trust_approve_bank_reconciliation` refuses
   while any is held in the account, and the three-way reconciliation shows it as "of which
   unapplied cash" after the beneficiary ledgers. Append-only, audited; the AI role reads them.
 - Deposits the owner holds (migration 20261106000241, `src/pms/api/owner_held.py`): a tenant's

@@ -152,6 +152,64 @@ describe("UnappliedCash", () => {
     }]]);
   });
 
+  it("records it as an owner's contribution to an account in its own trust bank account, once confirmed", async () => {
+    const account = (n: number, bank: string) => ({
+      account: `a${n}`, owner_id: `o${n}`, owner: `Owner ${n}`, property_id: `p${n}`, property: `Property ${n}`,
+      bank_account: bank === "b1" ? "Operating trust" : "Second trust", bank_account_id: bank, balance: "0.00",
+      reserve: "0.00", unpaid_bills: "0.00", available: "0.00", has_agreement: true, payout_method: "check",
+    });
+    const fetch = server({
+      "/api/unapplied": [HELD],
+      "/api/payables/owners": [account(1, "b1"), account(2, "b2"), account(3, "b1")],
+      "/api/payables/contributions/unapplied/u1": { transfer: "tr9", amount: "200.00" },
+    });
+    render(<UnappliedCash banks={BANKS} refresh={0} changed={() => undefined} />);
+    const row = await screen.findByRole("row", { name: "J. Sample $500.00" });
+    fireEvent.click(within(row).getByRole("button", { name: "Actions for J. Sample $500.00" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "It's an owner's money" }));
+    const panel = screen.getByRole("dialog", { name: "An owner's money" });
+    const into = await within(panel).findByLabelText("Owner's property account");
+    // Only the accounts in the trust bank account it came into.
+    expect(within(into).getAllByRole("option").map((o) => o.textContent)).toEqual([
+      "Owner 1, Property 1", "Owner 3, Property 3",
+    ]);
+    fireEvent.change(into, { target: { value: "a3" } });
+    fireEvent.change(within(panel).getByLabelText("Amount (leave empty for all $500.00)"), { target: { value: "200.00" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "Record $200.00 as the owner's" }));
+    const question = screen.getByRole("alertdialog");
+    expect(question.textContent).toContain(
+      "Record $200.00 of unapplied cash from J. Sample as Owner 3, Property 3's contribution?",
+    );
+    expect(question.textContent).toContain("It moves into their property account in Operating trust.");
+    fireEvent.click(within(question).getByRole("button", { name: "Record contribution" }));
+
+    expect(await screen.findByText("Recorded $200.00 as Owner 3, Property 3's contribution.")).toBeTruthy();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(posted(fetch)).toEqual([["/api/payables/contributions/unapplied/u1", {
+      request_id: expect.any(String), account: "a3", amount: "200.00", on: companyDay(),
+    }]]);
+  });
+
+  it("says when no owner's account is in its trust bank account, or the accounts can't load", async () => {
+    server({ "/api/unapplied": [HELD], "/api/payables/owners": [] });
+    render(<UnappliedCash banks={BANKS} refresh={0} changed={() => undefined} />);
+    let row = await screen.findByRole("row", { name: "J. Sample $500.00" });
+    fireEvent.click(within(row).getByRole("button", { name: "Actions for J. Sample $500.00" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "It's an owner's money" }));
+    expect(await screen.findByText("No owner's property account is in Operating trust.")).toBeTruthy();
+    cleanup();
+
+    server({ "/api/unapplied": [HELD] });
+    render(<UnappliedCash banks={BANKS} refresh={0} changed={() => undefined} />);
+    row = await screen.findByRole("row", { name: "J. Sample $500.00" });
+    fireEvent.click(within(row).getByRole("button", { name: "Actions for J. Sample $500.00" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "It's an owner's money" }));
+    const panel = screen.getByRole("dialog", { name: "An owner's money" });
+    expect((await within(panel).findByRole("alert")).textContent)
+      .toBe("Owners' accounts couldn't load: no /api/payables/owners");
+    expect(within(panel).queryByRole("button", { name: /as the owner's/ })).toBeNull();
+  });
+
   it("refunds part of it once staff confirm the amount, and says why the books refuse more", async () => {
     const refusal = "only $500.00 of this unapplied cash is left; $600.00 is more";
     const fetch = server({ "/api/unapplied": [HELD] }, { "/api/unapplied/u1/refund": refusal });

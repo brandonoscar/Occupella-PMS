@@ -127,6 +127,9 @@ TABLES = {
     "trust_unapplied_receipts": {"SELECT", "INSERT"},
     "trust_unapplied_applications": {"SELECT", "INSERT"},
     "trust_unapplied_refunds": {"SELECT"},
+    # Unapplied cash recorded as an owner's contribution (migration 20261116000210): written only
+    # by trust_contribute_unapplied_cash.
+    "trust_unapplied_contributions": {"SELECT"},
     # Deposits the owner holds, outside trust (migration 20261106000241), and what the owner did
     # with each at move-out: records the app writes; no money moves.
     "trust_owner_held_deposits": {"SELECT", "INSERT"},
@@ -649,6 +652,8 @@ FUNCTIONS = {
     "trust_check_unapplied_receipt()": set(),
     "trust_check_unapplied_use()": set(),
     "trust_refund_unapplied_cash(uuid,uuid,numeric,text,text,text,timestamptz)": {"trust_app"},
+    # ... and recorded as an owner's contribution (migration 20261116000210).
+    "trust_contribute_unapplied_cash(uuid,uuid,text,numeric,text,timestamptz)": {"trust_app"},
     "trust_check_owner_held_deposit()": set(),
     # The company covers an owner's shortfall when a payment bounces, and the owner pays it back
     # (migration 20261115000100): what a bounce would leave short, what is owed back, the two
@@ -1045,6 +1050,9 @@ SECURITY_DEFINER = {
     "trust_report_tax_credit_compliance(uuid,date)",
     # Refunds unapplied cash through the cash, a payout writing the refund only it writes.
     "trust_refund_unapplied_cash(uuid,uuid,numeric,text,text,text,timestamptz)",
+    # Records unapplied cash as an owner's contribution, writing the records only it writes
+    # (migration 20261116000210).
+    "trust_contribute_unapplied_cash(uuid,uuid,text,numeric,text,timestamptz)",
     # Locks the receipt an application or a refund takes from, which the app can't.
     "trust_check_unapplied_use()",
     # The company's cover of a returned payment's shortfall, and its repayment (migration

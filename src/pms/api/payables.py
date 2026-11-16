@@ -1715,6 +1715,9 @@ class OwnerMoney(BaseModel):
     property_id: UUID
     property: str
     bank_account: str
+    # The trust bank account it is held in (unapplied cash there may become the owner's, migration
+    # 20261116000210).
+    bank_account_id: UUID
     balance: str
     reserve: str
     unpaid_bills: str
@@ -1755,7 +1758,8 @@ SELECT a.ledger_account_id, o.id, o.display_name, p.id, p.display_name, b.displa
                WHERE k.pmc_id = a.pmc_id AND k.owner_id = o.id),
        -- What the company covered of the account's shortfall when a payment bounced, not yet
        -- paid back (migration 20261115000100).
-       trust_company_advance_owed(a.ledger_account_id)
+       trust_company_advance_owed(a.ledger_account_id),
+       a.bank_account_id
 FROM trust_ledger_accounts AS a
 JOIN trust_owners AS o ON o.id = a.owner_id
 JOIN trust_properties AS p ON p.id = a.property_id
@@ -1823,6 +1827,7 @@ def owner_money(
             payout_method=row[10],
             bank_on_file=row[11],
             owed_to_company=cents(row[12]),
+            bank_account_id=row[13],
         )
         for row in rows
     ]

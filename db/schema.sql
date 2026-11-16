@@ -5914,6 +5914,84 @@ $$;
 
 
 --
+-- Name: trust_contribute_unapplied_cash(uuid, uuid, text, numeric, text, timestamp with time zone); Type: FUNCTION; Schema: public; Owner: -
+--
+
+CREATE FUNCTION public.trust_contribute_unapplied_cash(p_pmc_id uuid, p_receipt_id uuid, p_account text, p_amount numeric, p_request_key text, p_event_at timestamp with time zone) RETURNS text
+    LANGUAGE plpgsql SECURITY DEFINER
+    SET search_path TO 'public', 'pg_temp'
+    AS $_$
+DECLARE
+    v_receipt trust_unapplied_receipts;
+    v_done trust_unapplied_contributions;
+    v_account trust_ledger_accounts;
+    v_transfer text;
+BEGIN
+    IF coalesce(p_request_key, '') = '' OR length(p_request_key) > 170 OR p_amount IS NULL
+       OR p_amount <= 0 OR p_amount <> round(p_amount, 2) THEN
+        RAISE EXCEPTION 'trust: unapplied cash recorded as an owner''s takes a request key of 170 '
+            'characters at most and a positive amount in cents'
+            USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+    -- Applications, refunds and these of one receipt wait for each other on its row, as
+    -- trust_check_unapplied_use takes it (READ COMMITTED: the owner's account is locked below).
+    SELECT r.* INTO v_receipt FROM trust_unapplied_receipts AS r
+    WHERE r.id = p_receipt_id AND r.pmc_id = p_pmc_id
+    FOR NO KEY UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'trust: no unapplied cash % in PMC %', p_receipt_id, p_pmc_id
+            USING ERRCODE = 'invalid_parameter_value';
+    END IF;
+    SELECT c.* INTO v_done FROM trust_unapplied_contributions AS c
+    WHERE c.pmc_id = p_pmc_id AND c.request_key = p_request_key;
+    IF FOUND THEN
+        IF (v_done.receipt_id, v_done.ledger_account_id, v_done.amount)
+           IS DISTINCT FROM (p_receipt_id, p_account, p_amount) THEN
+            RAISE EXCEPTION 'trust: request key % recorded other unapplied cash as an owner''s '
+                'already', p_request_key
+                USING ERRCODE = 'unique_violation',
+                      HINT = 'Use a new key for a new contribution; resend a key only to retry.';
+        END IF;
+        RETURN v_done.transfer_id;  -- a retry: the contribution made then
+    END IF;
+    -- The owner's property account, locked as every move of an owner's money locks it.
+    v_account := trust_lock_owner_account(p_pmc_id, p_account);
+    IF v_account.bank_account_id <> v_receipt.bank_account_id THEN
+        RAISE EXCEPTION 'trust: the owner''s account % is in another trust bank account than this '
+            'unapplied cash', p_account
+            USING ERRCODE = 'check_violation';
+    END IF;
+    IF p_amount > trust_unapplied_left(p_receipt_id) THEN
+        RAISE EXCEPTION 'trust: only % of this unapplied cash is left; % is more',
+            to_char(trust_unapplied_left(p_receipt_id), 'FM$999,999,990.00'),
+            to_char(p_amount, 'FM$999,999,990.00')
+            USING ERRCODE = 'check_violation';
+    END IF;
+    SELECT t.id INTO v_transfer
+    FROM pgledger_create_transfers(
+        ARRAY[(v_receipt.ledger_account_id, p_account, p_amount)::transfer_request],
+        p_event_at,
+        jsonb_build_object(
+            'key', 'unapplied-contribution/' || p_request_key,
+            'kind', 'owner contribution',
+            'unapplied_id', v_receipt.id,
+            'memo', 'Owner contribution: unapplied cash from ' || v_receipt.payer
+        )
+    ) AS t;
+    -- An owner's contribution of its own kind: never matched to a tenant's charge, counted with
+    -- the contributions on the owner's statement and year-end.
+    INSERT INTO trust_owner_contributions (
+        pmc_id, request_key, ledger_account_id, amount, transfer_id
+    ) VALUES (p_pmc_id, 'unapplied-contribution/' || p_request_key, p_account, p_amount, v_transfer);
+    INSERT INTO trust_unapplied_contributions (
+        pmc_id, receipt_id, request_key, ledger_account_id, transfer_id, amount
+    ) VALUES (p_pmc_id, p_receipt_id, p_request_key, p_account, v_transfer, p_amount);
+    RETURN v_transfer;
+END;
+$_$;
+
+
+--
 -- Name: trust_cover_returned_payment(uuid, text, text, timestamp with time zone); Type: FUNCTION; Schema: public; Owner: -
 --
 
@@ -16028,6 +16106,8 @@ CREATE FUNCTION public.trust_unapplied_left(p_receipt_id uuid) RETURNS numeric
                        WHERE a.receipt_id = r.id), 0)
            - coalesce((SELECT sum(f.amount) FROM trust_unapplied_refunds AS f
                        WHERE f.receipt_id = r.id), 0)
+           - coalesce((SELECT sum(c.amount) FROM trust_unapplied_contributions AS c
+                       WHERE c.receipt_id = r.id), 0)
     FROM trust_unapplied_receipts AS r
     WHERE r.id = p_receipt_id
 $$;
@@ -20915,6 +20995,25 @@ CREATE TABLE public.trust_unapplied_applications (
 
 
 --
+-- Name: trust_unapplied_contributions; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.trust_unapplied_contributions (
+    id uuid DEFAULT gen_random_uuid() NOT NULL,
+    pmc_id uuid NOT NULL,
+    receipt_id uuid NOT NULL,
+    request_key text NOT NULL,
+    ledger_account_id text NOT NULL,
+    transfer_id text NOT NULL,
+    amount numeric NOT NULL,
+    recorded_by uuid,
+    created_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT trust_unapplied_contributions_amount_check CHECK (((amount > (0)::numeric) AND (amount = round(amount, 2)))),
+    CONSTRAINT trust_unapplied_contributions_request_key_check CHECK (((length(request_key) >= 1) AND (length(request_key) <= 170)))
+);
+
+
+--
 -- Name: trust_unapplied_receipts; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -24799,6 +24898,30 @@ ALTER TABLE ONLY public.trust_unapplied_applications
 
 
 --
+-- Name: trust_unapplied_contributions trust_unapplied_contributions_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_unapplied_contributions
+    ADD CONSTRAINT trust_unapplied_contributions_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: trust_unapplied_contributions trust_unapplied_contributions_pmc_id_request_key_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_unapplied_contributions
+    ADD CONSTRAINT trust_unapplied_contributions_pmc_id_request_key_key UNIQUE (pmc_id, request_key);
+
+
+--
+-- Name: trust_unapplied_contributions trust_unapplied_contributions_transfer_id_key; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_unapplied_contributions
+    ADD CONSTRAINT trust_unapplied_contributions_transfer_id_key UNIQUE (transfer_id);
+
+
+--
 -- Name: trust_unapplied_receipts trust_unapplied_receipts_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -27803,6 +27926,27 @@ CREATE INDEX trust_unapplied_applications_recorded_by ON public.trust_unapplied_
 
 
 --
+-- Name: trust_unapplied_contributions_account; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX trust_unapplied_contributions_account ON public.trust_unapplied_contributions USING btree (ledger_account_id);
+
+
+--
+-- Name: trust_unapplied_contributions_receipt; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX trust_unapplied_contributions_receipt ON public.trust_unapplied_contributions USING btree (receipt_id);
+
+
+--
+-- Name: trust_unapplied_contributions_recorded_by; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX trust_unapplied_contributions_recorded_by ON public.trust_unapplied_contributions USING btree (pmc_id, recorded_by);
+
+
+--
 -- Name: trust_unapplied_receipts_account; Type: INDEX; Schema: public; Owner: -
 --
 
@@ -29749,6 +29893,13 @@ CREATE TRIGGER trust_append_only BEFORE DELETE OR UPDATE OR TRUNCATE ON public.t
 
 
 --
+-- Name: trust_unapplied_contributions trust_append_only; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trust_append_only BEFORE DELETE OR UPDATE OR TRUNCATE ON public.trust_unapplied_contributions FOR EACH STATEMENT EXECUTE FUNCTION public.trust_refuse_ledger_rewrite();
+
+
+--
 -- Name: trust_unapplied_receipts trust_append_only; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -31618,6 +31769,13 @@ CREATE TRIGGER trust_audit AFTER INSERT OR DELETE OR UPDATE ON public.trust_unap
 
 
 --
+-- Name: trust_unapplied_contributions trust_audit; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trust_audit AFTER INSERT OR DELETE OR UPDATE ON public.trust_unapplied_contributions FOR EACH ROW EXECUTE FUNCTION public.trust_audit();
+
+
+--
 -- Name: trust_unapplied_receipts trust_audit; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -33347,6 +33505,13 @@ CREATE TRIGGER trust_recorded_by BEFORE INSERT ON public.trust_unapplied_applica
 
 
 --
+-- Name: trust_unapplied_contributions trust_recorded_by; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trust_recorded_by BEFORE INSERT ON public.trust_unapplied_contributions FOR EACH ROW EXECUTE FUNCTION public.trust_name_recorder();
+
+
+--
 -- Name: trust_unapplied_receipts trust_recorded_by; Type: TRIGGER; Schema: public; Owner: -
 --
 
@@ -33673,6 +33838,13 @@ CREATE TRIGGER trust_unapplied_receipt BEFORE INSERT ON public.trust_unapplied_r
 --
 
 CREATE TRIGGER trust_unapplied_use BEFORE INSERT ON public.trust_unapplied_applications FOR EACH ROW EXECUTE FUNCTION public.trust_check_unapplied_use();
+
+
+--
+-- Name: trust_unapplied_contributions trust_unapplied_use; Type: TRIGGER; Schema: public; Owner: -
+--
+
+CREATE TRIGGER trust_unapplied_use BEFORE INSERT ON public.trust_unapplied_contributions FOR EACH ROW EXECUTE FUNCTION public.trust_check_unapplied_use();
 
 
 --
@@ -39668,6 +39840,38 @@ ALTER TABLE ONLY public.trust_unapplied_applications
 
 
 --
+-- Name: trust_unapplied_contributions trust_unapplied_contributions_ledger_account_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_unapplied_contributions
+    ADD CONSTRAINT trust_unapplied_contributions_ledger_account_id_fkey FOREIGN KEY (ledger_account_id) REFERENCES public.trust_ledger_accounts(ledger_account_id);
+
+
+--
+-- Name: trust_unapplied_contributions trust_unapplied_contributions_pmc_id_receipt_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_unapplied_contributions
+    ADD CONSTRAINT trust_unapplied_contributions_pmc_id_receipt_id_fkey FOREIGN KEY (pmc_id, receipt_id) REFERENCES public.trust_unapplied_receipts(pmc_id, id);
+
+
+--
+-- Name: trust_unapplied_contributions trust_unapplied_contributions_pmc_id_recorded_by_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_unapplied_contributions
+    ADD CONSTRAINT trust_unapplied_contributions_pmc_id_recorded_by_fkey FOREIGN KEY (pmc_id, recorded_by) REFERENCES public.trust_staff(pmc_id, id);
+
+
+--
+-- Name: trust_unapplied_contributions trust_unapplied_contributions_transfer_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.trust_unapplied_contributions
+    ADD CONSTRAINT trust_unapplied_contributions_transfer_id_fkey FOREIGN KEY (transfer_id) REFERENCES public.pgledger_transfers(id);
+
+
+--
 -- Name: trust_unapplied_receipts trust_unapplied_receipts_ledger_account_id_fkey; Type: FK CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -40334,4 +40538,5 @@ INSERT INTO public.schema_migrations (version) VALUES
     ('20261115000310'),
     ('20261115000320'),
     ('20261115000400'),
-    ('20261116000200');
+    ('20261116000200'),
+    ('20261116000210');

@@ -36,3 +36,7 @@ export function waited(days: number): string {
 
 // Held a month or more: it should have found its lease by now.
 export const LONG_WAIT_DAYS = 30;
+
+// Unapplied cash that was an owner's money (migration 20261116000210): recorded as their
+// contribution to a property account of theirs in the same trust bank account. Owners' money work.
+export const TO_OWNER = "/api/payables/contributions/unapplied";

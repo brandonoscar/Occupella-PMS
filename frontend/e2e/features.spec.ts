@@ -5000,7 +5000,7 @@ test("staff record a deposit the owner holds outside trust on the lease page, se
   await expectAccessible(page);
 });
 
-test("staff record money they can't match yet as unapplied cash, month-end waits for it, and they apply part to a lease and refund the rest", async ({
+test("staff record money they can't match yet as unapplied cash, month-end waits for it, and they apply part to a lease, record part as an owner's money and refund the rest", async ({
   page,
 }) => {
   const people = seed.features["unapplied-cash"]!;
@@ -5045,15 +5045,30 @@ test("staff record money they can't match yet as unapplied cash, month-end waits
   await expect(page.getByText("Applied $300.00 of unapplied cash to Aspen Row · Unit 1.")).toBeVisible();
   await expect(card.getByRole("row", { name: "J. Sample $200.00", exact: true })).toBeVisible();
 
-  // The rest goes back to who sent it, once staff confirm the amount.
+  // $120.00 of it was Demo Owner B's money all along (GitHub issue #21): it becomes their
+  // contribution to Aspen Row, once staff confirm the amount.
   await page.getByRole("button", { name: "Actions for J. Sample $200.00", exact: true }).click();
+  await page.getByRole("menuitem", { name: "It's an owner's money", exact: true }).click();
+  panel = page.getByRole("dialog", { name: "An owner's money" });
+  await panel.getByLabel("Owner's property account").selectOption({ label: "Demo Owner B, Aspen Row" });
+  await panel.getByLabel("Amount (leave empty for all $200.00)").fill("120.00");
+  await panel.getByRole("button", { name: /^Record \$120\.00 as the owner's/ }).click();
+  await expect(page.getByRole("alertdialog")).toContainText(
+    "Record $120.00 of unapplied cash from J. Sample as Demo Owner B, Aspen Row's contribution?",
+  );
+  await page.getByRole("alertdialog").getByRole("button", { name: "Record contribution", exact: true }).click();
+  await expect(page.getByText("Recorded $120.00 as Demo Owner B, Aspen Row's contribution.")).toBeVisible();
+  await expect(card.getByRole("row", { name: "J. Sample $80.00", exact: true })).toBeVisible();
+
+  // The rest goes back to who sent it, once staff confirm the amount.
+  await page.getByRole("button", { name: "Actions for J. Sample $80.00", exact: true }).click();
   await page.getByRole("menuitem", { name: "Refund", exact: true }).click();
   panel = page.getByRole("dialog", { name: "Refund unapplied cash" });
   await expect(panel.getByLabel("Paid to")).toHaveValue("J. Sample");
-  await panel.getByRole("button", { name: /^Refund \$200\.00/ }).click();
-  await expect(page.getByRole("alertdialog")).toContainText("Refund $200.00 of unapplied cash to J. Sample by check");
+  await panel.getByRole("button", { name: /^Refund \$80\.00/ }).click();
+  await expect(page.getByRole("alertdialog")).toContainText("Refund $80.00 of unapplied cash to J. Sample by check");
   await page.getByRole("alertdialog").getByRole("button", { name: "Refund", exact: true }).click();
-  await expect(page.getByText("Refunded $200.00 to J. Sample.")).toBeVisible();
+  await expect(page.getByText("Refunded $80.00 to J. Sample.")).toBeVisible();
   await expect(card.getByText("None held.")).toBeVisible();
   await expectAccessible(page);
 

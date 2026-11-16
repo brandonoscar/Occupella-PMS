@@ -593,3 +593,167 @@ def test_a_custom_role_without_rent_records_no_unapplied_cash(
 
     assert answer.status_code == 403, answer.text
     assert ok(other_client.get("/api/unapplied"), 200) == []
+
+
+# --- unapplied cash that was an owner's money (migration 20261116000210, GitHub issue #21) -------
+
+
+def to_owner(client, receipt, **body):
+    return send(
+        client,
+        f"/api/payables/contributions/unapplied/{receipt}",
+        **({"request_id": uuid.uuid4()} | body),
+    )
+
+
+def test_unapplied_cash_recorded_as_an_owners_contribution_once_never_past_what_is_left(
+    client, conn, staff, pmc
+):
+    made = receive(client, amount="500.00")
+    owner = pmc.owners[0].account
+    request_id = uuid.uuid4()
+
+    part = ok(to_owner(client, made["id"], request_id=request_id, account=owner, amount="200.00"))
+    again = ok(to_owner(client, made["id"], request_id=request_id, account=owner))
+    too_much = to_owner(client, made["id"], account=owner, amount="300.01")
+    rest = ok(to_owner(client, made["id"], account=owner, on=TODAY - DAY))
+    nothing = to_owner(client, made["id"], account=owner)
+
+    assert part == again and part["amount"] == "200.00"
+    refused(too_much, 409, "only $300.00 of this unapplied cash is left; $300.01 is more")
+    assert rest["amount"] == "300.00"
+    refused(nothing, 409, "nothing is left of this unapplied cash to record as an owner's")
+    assert balance(conn, owner) == Decimal("500.00")
+    assert balance(conn, unapplied_account(conn, pmc)) == Decimal("0.00")
+    assert ok(client.get("/api/unapplied"), 200) == []
+    # The owner's contributions, naming who recorded them; what the owners page may pay out.
+    assert conn.execute(
+        "SELECT amount, recorded_by FROM trust_unapplied_contributions WHERE pmc_id = %s"
+        " ORDER BY created_at",
+        (pmc.pmc_id,),
+    ).fetchall() == [(Decimal("200.00"), staff.person_id), (Decimal("300.00"), staff.person_id)]
+    [money] = [a for a in ok(client.get("/api/payables/owners"), 200) if a["account"] == owner]
+    assert (money["balance"], money["bank_account_id"]) == ("500.00", str(pmc.operating_bank_id))
+    # The same request id with another amount is refused, in words.
+    refused(
+        to_owner(client, made["id"], request_id=request_id, account=owner, amount="1.00"),
+        409,
+        f"request key {request_id} recorded other unapplied cash as an owner's already",
+    )
+    assert set(bank_sums(conn, pmc.pmc_id).values()) == {Decimal(0)}
+
+
+def test_unapplied_cash_goes_only_to_an_owners_account_in_its_own_trust_bank_account(
+    client, conn, staff, pmc
+):
+    bank = ok(
+        send(client, "/api/setup/bank-accounts", kind="operating", name="Second operating account")
+    )["id"]
+    owner = ok(send(client, "/api/setup/owners", name="Owner 3"))["id"]
+    home = conn.execute(
+        "INSERT INTO trust_properties (pmc_id, display_name) VALUES (%s, 'Property 3')"
+        " RETURNING id",
+        (pmc.pmc_id,),
+    ).fetchone()[0]
+    elsewhere = open_account(conn, pmc.pmc_id, bank, "owner_property", owner, home)
+    made = receive(client, bank_account_id=pmc.operating_bank_id)
+    theirs = make_pmc(conn)
+
+    refused(
+        to_owner(client, made["id"], account=elsewhere),
+        409,
+        "this owner's account is in another trust bank account than this unapplied cash",
+    )
+    refused(to_owner(client, made["id"], account=pmc.prepaid_rent), 404, "no such owner account")
+    refused(to_owner(client, made["id"], account=theirs.owners[0].account), 404)
+    refused(to_owner(client, uuid.uuid4(), account=pmc.owners[0].account), 404)
+    assert ok(client.get("/api/unapplied"), 200)[0]["left"] == "500.00"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"amount": "0.00"},
+        {"amount": "-5.00"},
+        {"amount": "1.001"},
+        {"account": ""},
+        {"account": None},
+        {"request_id": "soon"},
+        {"on": lambda: str(TODAY + DAY)},
+    ],
+)
+def test_bad_contributions_from_unapplied_cash_are_refused_and_record_nothing(
+    client, conn, staff, pmc, change
+):
+    made = receive(client)
+    body = {"request_id": str(uuid.uuid4()), "account": pmc.owners[0].account} | fresh(change)
+
+    answer = client.post(f"/api/payables/contributions/unapplied/{made['id']}", json=body)
+
+    assert answer.status_code == 422, answer.text
+    assert balance(conn, pmc.owners[0].account) == Decimal("0.00")
+
+
+@pytest.mark.parametrize("caller", ["nobody", "owner", "tenant"])
+def test_only_staff_record_unapplied_cash_as_an_owners(client, conn, app_conn, pmc, caller):
+    if caller == "owner":
+        join_as_owner(client, app_conn, pmc)
+    elif caller == "tenant":
+        join_as_tenant(client, conn, app_conn, pmc)
+
+    answer = to_owner(client, uuid.uuid4(), account=pmc.owners[0].account)
+
+    assert answer.status_code == (401 if caller == "nobody" else 403)
+
+
+def test_recording_unapplied_cash_as_an_owners_takes_the_owners_money_area(
+    client, other_client, conn, app_conn, staff, pmc
+):
+    made = receive(client)
+    clerk = join_as_staff(other_client, conn, app_conn, pmc, name="Clerk 2", roles=[])
+
+    def give(name, areas):
+        role = ok(client.post("/api/custom-roles", json={"name": name, "areas": areas}))
+        ok(
+            client.post(
+                f"/api/custom-roles/{role['id']}/staff",
+                json={"staff_id": str(clerk.person_id), "granted": True},
+            ),
+            204,
+        )
+
+    give("Rent", ["rent"])
+    answer = to_owner(other_client, made["id"], account=pmc.owners[0].account)
+    assert answer.status_code == 403, answer.text
+    assert "owners" in answer.json()["detail"]
+    give("Owners", ["owners"])
+    ok(to_owner(other_client, made["id"], account=pmc.owners[0].account, amount="5.00"))
+    assert balance(conn, pmc.owners[0].account) == Decimal("5.00")
+
+
+@pytest.mark.timing
+def test_recording_as_an_owners_and_refunding_one_receipt_wait_for_each_other_first(
+    client, conn, database_url, staff, pmc
+):
+    """Recording it as an owner's takes the receipt's own lock first, as applying and refunding
+    do: the second waits there, having posted nothing."""
+    made = receive(client, amount="500.00")
+    holder = psycopg.connect(database_url)
+    holder.execute(
+        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+        (f"unapplied receipt {made['id']}",),
+    )
+    answer: dict = {}
+    thread = threading.Thread(
+        target=lambda: answer.update(it=to_owner(client, made["id"], account=pmc.owners[0].account))
+    )
+    thread.start()
+    try:
+        assert waiting_on_an_advisory_lock(conn)
+        assert balance(conn, pmc.owners[0].account) == Decimal("0.00")  # nothing moved yet
+    finally:
+        holder.rollback()
+        holder.close()
+        thread.join(timeout=30)
+    ok(answer["it"])
+    assert balance(conn, pmc.owners[0].account) == Decimal("500.00")

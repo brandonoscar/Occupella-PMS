@@ -6,8 +6,9 @@ account's unapplied cash account, under a key the page makes, as every receipt i
 they apply it to a lease, where it pays what the lease owes as Receive payment does (rent first,
 the owners' accounts and the company's fee account for fees it keeps, the rest prepaid rent), or
 refund it through the bank's cash, a payout naming to whom (the disburse role and the account's
-signers). The list says how long each has waited. While any is held in a trust bank account, its
-month-end isn't approved. Nothing here sends money: the PMS records what the bank did.
+signers), or record it as an owner's contribution when it was the owner's money (migration
+20261116000210). The list says how long each has waited. While any is held in a trust bank
+account, its month-end isn't approved. Nothing here sends money: the PMS records what the bank did.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, StringConstraints
 
 from pms import notices
-from pms.api import outbox, rent
+from pms.api import outbox, payables, rent
 from pms.api.deps import Conn, Staff, refusal
 
 router = APIRouter(prefix="/api/unapplied")
@@ -333,3 +334,63 @@ def refund(session: Staff, conn: Conn, receipt_id: UUID, new: Refund) -> Refunde
         raise HTTPException(409, refusal(refused)) from None
     assert row is not None
     return Refunded(transfer=row[0], amount=rent.cents(amount))
+
+
+# Unapplied cash that was an owner's money all along (migration 20261116000210, GitHub issue #21):
+# recorded as their contribution to one of their property accounts. It is owners' money work, the
+# custom roles' area of Record contribution (POST /api/payables/contributions), not rent's: it
+# raises what may be drawn out to the owner, and no tenant's charge is paid.
+owners_router = APIRouter(prefix="/api/payables/contributions/unapplied")
+
+
+class ToOwner(BaseModel):
+    request_id: UUID
+    # The owner's property account, in the trust bank account the cash came into.
+    account: Annotated[str, StringConstraints(min_length=1, max_length=100)]
+    # How much of it; all that is left unless said.
+    amount: rent.Amount | None = None
+    on: date | None = None
+
+
+class Contributed(BaseModel):
+    transfer: str
+    amount: str
+
+
+@owners_router.post("/{receipt_id}", status_code=201)
+def to_owner(session: Staff, conn: Conn, receipt_id: UUID, new: ToOwner) -> Contributed:
+    """Records unapplied cash, all that is left unless said, as an owner's contribution to their
+    property account in the same trust bank account: it moves from the unapplied cash account into
+    theirs, never past what is left. The same request id again returns it."""
+    lock_receipt(conn, receipt_id)
+    _, bank, _, _, left = receipt_row(conn, session.pmc_id, receipt_id)
+    if payables.owner_account(conn, session.pmc_id, new.account) != bank:
+        raise HTTPException(
+            409, "this owner's account is in another trust bank account than this unapplied cash"
+        )
+    on = new.on or rent.today(conn, session.pmc_id)
+    rent.not_after_today(conn, session.pmc_id, on)
+    done = conn.execute(
+        "SELECT amount FROM trust_unapplied_contributions WHERE pmc_id = %s AND request_key = %s",
+        (session.pmc_id, str(new.request_id)),
+    ).fetchone()
+    amount = new.amount if new.amount is not None else Decimal(done[0] if done else left)
+    if amount <= 0:
+        raise HTTPException(409, "nothing is left of this unapplied cash to record as an owner's")
+    try:
+        with conn.transaction():
+            row = conn.execute(
+                "SELECT trust_contribute_unapplied_cash(%s, %s, %s, %s, %s, %s)",
+                (
+                    session.pmc_id,
+                    receipt_id,
+                    new.account,
+                    amount,
+                    str(new.request_id),
+                    rent.at(on),
+                ),
+            ).fetchone()
+    except (psycopg.errors.CheckViolation, psycopg.errors.UniqueViolation) as refused:
+        raise HTTPException(409, refusal(refused)) from None
+    assert row is not None
+    return Contributed(transfer=row[0], amount=rent.cents(amount))
