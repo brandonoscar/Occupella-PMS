@@ -1,5 +1,5 @@
 -- migrate:up
--- Draws hold back what an owner owes the company (the founder, 2026-11-15, GitHub issue #20;
+-- Draws hold back what an owner owes the company (the founder, 2026-11-15;
 -- docs/edge-cases.md M-060). When a payment bounced after the owner's money went out, the company
 -- covered the owner's shortfall with its own money (trust_company_advances, migration
 -- 20261115000100), and the owner owes it back (trust_company_advance_owed). Draws didn't hold it

@@ -1,5 +1,5 @@
 """Property-based tests for draws holding back what an owner owes the company (migration
-20261116000200, GitHub issue #20; the founder, 2026-11-15; docs/edge-cases.md M-060).
+20261116000200; the founder, 2026-11-15; docs/edge-cases.md M-060).
 
 Hypothesis gives an owner's property account a reserve, charges its lease rent, records tenants'
 payments and owner contributions, enters unpaid bills, bounces random payments with the

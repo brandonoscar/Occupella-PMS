@@ -1,4 +1,4 @@
-"""Fees the company gives back, through the API (migration 20261116000220, GitHub issue #1;
+"""Fees the company gives back, through the API (migration 20261116000220;
 docs/edge-cases.md M-153): a lease's end gives back by itself what it credited of a fee the
 company keeps that the tenant had paid in full, as their prepaid rent; once the company took its
 fees out of trust, it waits, the lease's page says so (GET /api/rent/leases/<id>/company-fees-back)

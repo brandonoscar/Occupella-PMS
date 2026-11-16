@@ -3458,7 +3458,7 @@ test("the company covers an owner's shortfall when a payment bounces, and the ow
   const owes = "Cedar House owes the company $110.00: it covered the account when a payment bounced and the account was short. Draws keep it back until it is repaid.";
   await expect(page.getByRole("main")).toContainText(owes);
   await recordContribution(page, "Demo Owner A", "Cedar House", "200.00");
-  // Draws hold back what the owner owes the company (GitHub issue #20): Available is the cash
+  // Draws hold back what the owner owes the company: Available is the cash
   // less the reserve, the unpaid bills and the $110.00.
   const cells = (await ownerProperty(page, "Demo Owner A", "Cedar House")).getByRole("cell");
   await expect(cells.nth(2)).toHaveText("$200.00");
@@ -3476,7 +3476,7 @@ test("the company covers an owner's shortfall when a payment bounces, and the ow
   await expect((await ownerProperty(page, "Demo Owner A", "Cedar House")).getByRole("cell").nth(2)).toHaveText("$90.00");
 });
 
-// docs/edge-cases.md M-153 (GitHub issue #1; the founder, 2026-11-15): Drew Sample paid this
+// docs/edge-cases.md M-153 (the founder, 2026-11-15): Drew Sample paid this
 // month's $30.00 resident benefit package, which the company keeps, and the company took its fees
 // out of trust since. The lease ends on the month's first day: the package's days after it go
 // back to Drew as prepaid rent, not off the owner's rent. The company's fee account holds none of
@@ -5099,7 +5099,7 @@ test("staff record money they can't match yet as unapplied cash, month-end waits
   await expect(page.getByText("Applied $300.00 of unapplied cash to Aspen Row · Unit 1.")).toBeVisible();
   await expect(card.getByRole("row", { name: "J. Sample $200.00", exact: true })).toBeVisible();
 
-  // $120.00 of it was Demo Owner B's money all along (GitHub issue #21): it becomes their
+  // $120.00 of it was Demo Owner B's money all along: it becomes their
   // contribution to Aspen Row, once staff confirm the amount.
   await page.getByRole("button", { name: "Actions for J. Sample $200.00", exact: true }).click();
   await page.getByRole("menuitem", { name: "It's an owner's money", exact: true }).click();

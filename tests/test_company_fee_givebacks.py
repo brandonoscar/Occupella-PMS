@@ -1,4 +1,4 @@
-"""The company gives back an unearned fee it keeps (migration 20261116000220, GitHub issue #1;
+"""The company gives back an unearned fee it keeps (migration 20261116000220;
 docs/edge-cases.md M-153; the founder, 2026-11-15).
 
 A lease of $1,000.00 rent and a $30.00 resident benefit package the company keeps: the tenant

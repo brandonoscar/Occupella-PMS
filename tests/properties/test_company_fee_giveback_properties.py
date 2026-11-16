@@ -1,5 +1,5 @@
 """Property-based test of the company giving back an unearned fee it keeps (migration
-20261116000220, GitHub issue #1; docs/edge-cases.md M-153).
+20261116000220; docs/edge-cases.md M-153).
 
 Hypothesis charges a lease a month's rent and a monthly fee the company keeps, pays random parts
 of each (maybe the company takes its fees out of trust), and ends the lease on a random day of

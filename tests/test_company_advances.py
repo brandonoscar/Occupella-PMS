@@ -338,7 +338,7 @@ def test_a_repayment_never_takes_the_owner_below_zero(app_conn, books):
 
 
 def test_a_draw_holds_back_what_the_owner_owes_the_company(conn, app_conn, books):
-    # GitHub issue #20 (migration 20261116000200): the company's cover stays in the account until
+    # (migration 20261116000200): the company's cover stays in the account until
     # the owner pays it back, as unpaid bills do.
     books.bounce(cover=uuid.uuid4())
     conn.execute(

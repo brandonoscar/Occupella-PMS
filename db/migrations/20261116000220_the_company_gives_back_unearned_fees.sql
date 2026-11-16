@@ -1,5 +1,5 @@
 -- migrate:up
--- The company gives back an unearned fee it keeps (the founder, 2026-11-15, GitHub issue #1;
+-- The company gives back an unearned fee it keeps (the founder, 2026-11-15;
 -- docs/edge-cases.md M-153). A lease ending mid-month credits each monthly charge for the days
 -- after its end (trust_end_lease, migration 0051). A fee the company keeps whose credit finds it
 -- unpaid comes off that fee (migration 20261107000100); one the tenant had paid in full could

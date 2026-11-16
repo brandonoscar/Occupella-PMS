@@ -239,7 +239,7 @@ def test_staff_take_the_owners_repayment_once_and_never_more_than_is_owed(client
 
 
 def test_pay_owners_holds_back_what_the_owner_owes_the_company(client, conn, staff, short, pmc):
-    # GitHub issue #20 (migration 20261116000200): what the owner owes back stays in the account.
+    # (migration 20261116000200): what the owner owes back stays in the account.
     ok(short.bounce(client, cover_shortfall=True, request_id=uuid.uuid4()))
     contribute(conn, pmc.pmc_id, short.owner, "in-1", "500.00", datetime.now(UTC))
     assert owner_account(client, pmc)["available"] == "390.00"

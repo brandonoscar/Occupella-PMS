@@ -595,7 +595,7 @@ def test_a_custom_role_without_rent_records_no_unapplied_cash(
     assert ok(other_client.get("/api/unapplied"), 200) == []
 
 
-# --- unapplied cash that was an owner's money (migration 20261116000210, GitHub issue #21) -------
+# --- unapplied cash that was an owner's money (migration 20261116000210) -------
 
 
 def to_owner(client, receipt, **body):

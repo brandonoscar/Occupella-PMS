@@ -1,5 +1,5 @@
 """Unapplied cash recorded as an owner's contribution in the database (migration 20261116000210,
-GitHub issue #21; the founder, 2026-11-15): from the trust bank account's unapplied cash account
+the founder, 2026-11-15): from the trust bank account's unapplied cash account
 into one of the owner's property accounts in the same trust bank account, an owner contribution of
 its own kind (trust_owner_contributions), once per request key, never past what is left of the
 receipt, waiting on the receipt's lock with applying and refunding."""

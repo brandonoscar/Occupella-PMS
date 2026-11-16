@@ -336,7 +336,7 @@ def refund(session: Staff, conn: Conn, receipt_id: UUID, new: Refund) -> Refunde
     return Refunded(transfer=row[0], amount=rent.cents(amount))
 
 
-# Unapplied cash that was an owner's money all along (migration 20261116000210, GitHub issue #21):
+# Unapplied cash that was an owner's money all along (migration 20261116000210):
 # recorded as their contribution to one of their property accounts. It is owners' money work, the
 # custom roles' area of Record contribution (POST /api/payables/contributions), not rent's: it
 # raises what may be drawn out to the owner, and no tenant's charge is paid.
