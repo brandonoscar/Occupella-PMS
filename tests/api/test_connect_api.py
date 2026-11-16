@@ -1857,6 +1857,78 @@ def test_a_refund_through_stripe_connect_is_on_the_payments_account_keeping_occu
         assert [(f["disputed"], f["paid"]) for f in flagged] == [("150.00", "500.00")]
 
 
+def test_a_refund_through_connect_the_books_no_longer_hold_is_kept_and_waits_saying_why(
+    database_url, monkeypatch, stripe, conn, app_conn, pmc, lease
+):
+    """docs/edge-cases.md P-181: Stripe says a refund of a whole $1,500.00 succeeded after the
+    move-out gave its $300.00 of prepaid rent back to the tenant. The report is acknowledged and
+    kept; nothing moves; the refund waits on Banking saying what the books still hold."""
+    answers, _ = stripe
+    tag = uuid4().hex[:10]
+    with TestClient(create_app(stripe_settings(database_url, monkeypatch))) as browser:
+        acct = connected_through_stripe(browser, answers, conn, app_conn, pmc)
+        renter = TestClient(browser.app)
+        join_as_tenant(renter, conn, app_conn, pmc)
+        fund_company(conn, pmc)
+        answers[("POST", "/checkout/sessions")] = {
+            "id": f"cs_Synthetic3{tag}",
+            "url": f"https://checkout.stripe.test/c/cs_Synthetic3{tag}",
+        }
+        started = pay(renter, lease, "1500.00", "card")
+        intent = f"pi_Synthetic3{tag}"
+        answers[("GET", f"/payment_intents/{intent}")] = {
+            "amount": 150000,
+            "latest_charge": {"balance_transaction": {"fee": 1500}},
+            "metadata": {"payment_id": started["id"]},
+        }
+        answers[("GET", f"/checkout/sessions/cs_Synthetic3{tag}")] = {"payment_intent": intent}
+        paid = {
+            "id": f"cs_Synthetic3{tag}",
+            "object": "checkout.session",
+            "payment_status": "paid",
+            "client_reference_id": started["id"],
+            "payment_intent": intent,
+        }
+        ok(signed(browser, acct, "checkout.session.completed", paid))
+        answers[("POST", "/refunds")] = {
+            "id": f"re_Synthetic3{tag}",
+            "amount": 150000,
+            "status": "pending",
+            "metadata": {},
+        }
+        asked = ok(refund(browser, started["id"], "1500.00"), 201)
+        # Move-out: the lease ended yesterday, and the tenant's prepaid rent went back today.
+        ok(browser.post(f"/api/move-out/{lease}/end", json={"ends_on": str(TODAY - DAY)}), 204)
+        back = {"request_id": str(uuid4()), "on": str(TODAY)}
+        assert (
+            ok(browser.post(f"/api/move-out/{lease}/return", json=back), 201)["prepaid_returned"]
+            == "300.00"
+        )
+        owner = balance(conn, pmc.owners[0].account)
+        said = {
+            "id": f"re_Synthetic3{tag}",
+            "object": "refund",
+            "amount": 150000,
+            "status": "succeeded",
+            "payment_intent": intent,
+            "metadata": {"payment_id": started["id"], "refund_id": asked["id"]},
+        }
+        assert ok(signed(browser, acct, "refund.updated", said)) == {"recorded": True}
+        assert ok(signed(browser, acct, "refund.updated", said)) == {"recorded": True}
+        assert conn.execute(
+            "SELECT outcome FROM trust_refund_outcomes WHERE refund_id = %s", (asked["id"],)
+        ).fetchall() == [("succeeded",)]
+        assert balance(conn, pmc.owners[0].account) == owner
+        assert not conn.execute(
+            "SELECT 1 FROM pgledger_transfers WHERE metadata ->> 'key' = %s",
+            (f"refund/{asked['id']}",),
+        ).fetchone()
+        waiting = ok(browser.get("/api/payments/waiting"))
+        assert [(w["what"], w["owner_short"], w["books_hold"]) for w in waiting] == [
+            ("refund", None, "1200.00")
+        ]
+
+
 def test_each_night_stripe_is_asked_where_each_account_pays_out_and_a_move_stops_payments(
     database_url, monkeypatch, stripe, conn, app_conn, pmc, lease
 ):

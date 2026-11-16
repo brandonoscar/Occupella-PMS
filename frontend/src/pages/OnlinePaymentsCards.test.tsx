@@ -233,6 +233,19 @@ describe("OnlinePaymentsWaiting, an owner short of a return", () => {
     expect(typeof sent.request_id).toBe("string");
   });
 
+  it("says why a return or refund of more than the books hold can't be booked, and offers nothing that would fail", async () => {
+    server([
+      { ...FEE, payment_id: "p9", what: "return", company_owes: null, cover_needed: "0.00", amount: "1500.00", books_hold: "1250.00" },
+      { ...FEE, payment_id: "p10", refund_id: "r10", what: "refund", company_owes: null, cover_needed: "0.00", amount: "1500.00", books_hold: "1250.00" },
+    ]);
+    render(<OnlinePaymentsWaiting refresh={0} />);
+    const why = "the books hold only $1,250.00 of this $1,500.00 payment, as the rest of its prepaid rent went back to the tenant or was used since";
+    expect(await screen.findByText(`Came back, not undone yet: ${why}`)).toBeTruthy();
+    expect(screen.getByText(`Refunded to the tenant, not in the books yet: ${why}`)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Cover/ })).toBeNull();
+  });
+
   it("offers no cover for a return the owner's account can take", async () => {
     server([{ ...FEE, payment_id: "p8", what: "return", company_owes: null, cover_needed: "0.00", owner_short: null }]);
     render(<OnlinePaymentsWaiting refresh={0} />);

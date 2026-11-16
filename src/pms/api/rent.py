@@ -1109,6 +1109,15 @@ class CannotTakeBack(Exception):
         super().__init__(f"only {cents(left)} of the payment can be given back")
         self.left = left
 
+    @property
+    def words(self) -> str:
+        """As staff read it: what the books hold of the payment, and where the rest went (its
+        prepaid rent given back at move-out, or used elsewhere; docs/edge-cases.md P-181)."""
+        return (
+            f"the books hold ${self.left:,.2f} of this payment to give back: the rest of its"
+            " prepaid rent was used elsewhere since"
+        )
+
 
 @dataclass
 class TakeBackPlan:

@@ -538,6 +538,10 @@ REFUSED = (
     psycopg.errors.InvalidParameterValue,
     psycopg.errors.RaiseException,
     HTTPException,
+    # A refund or a part return of more than the books still hold of the payment (its prepaid
+    # rent given back at move-out since): the partner's report is kept, and it waits, saying so
+    # (docs/edge-cases.md P-181).
+    rent.CannotTakeBack,
 )
 
 
@@ -715,6 +719,25 @@ def record_return(conn: psycopg.Connection[Any], row: Row, day: date) -> bool:
         rent.bounce(conn, row.pmc_id, first[0], open_day(conn, row, day))
 
     return attempt(conn, step)
+
+
+def cannot_return(conn: psycopg.Connection[Any], row: Row) -> rent.CannotTakeBack | None:
+    """Why a paid payment's return that waits can't come out of the books at all now: of a part
+    that came back (or what is left after a refund), the books hold less of the payment than it
+    gives back, its prepaid rent given back at move-out since (docs/edge-cases.md P-181). Nothing
+    covers that. None when it can, or no such return waits (a whole bounce plans none)."""
+    if (
+        "returned" not in events_of(conn, row.id)
+        or not posted(conn, row.pmc_id, payment_key(row.id))
+        or posted(conn, row.pmc_id, bounce_key(row.id))
+        or whole_bounce(conn, row)
+    ):
+        return None
+    try:
+        rent.plan_take_back(conn, row.pmc_id, payment_key(row.id), part_back(conn, row))
+    except rent.CannotTakeBack as cannot:
+        return cannot
+    return None
 
 
 def owner_short(conn: psycopg.Connection[Any], row: Row) -> str | None:
@@ -1240,6 +1263,10 @@ class Waiting(BaseModel):
     # A return its owners' accounts can't take: what they are short together, which the company
     # may cover from its own money, the owner owing it back (docs/edge-cases.md M-060).
     owner_short: str | None = None
+    # A return or a refund ("return", "refund") of more than the books still hold of the payment,
+    # its prepaid rent given back at move-out since: what they hold of it. Nothing covers that,
+    # and it isn't booked (docs/edge-cases.md P-181).
+    books_hold: str | None = None
 
 
 def waiting(conn: psycopg.Connection[Any], pmc_id: UUID) -> list[Waiting]:
@@ -1281,7 +1308,9 @@ def waiting(conn: psycopg.Connection[Any], pmc_id: UUID) -> list[Waiting]:
         bank = bank_of(conn, row, paid_on, choices[0].account_id if choices else None)
         holds = rent.cents(held(conn, company_account(conn, pmc_id, bank)))
         memo = rent.lease_memo(conn, row.lease_id)
-        short = owner_short(conn, row) if any(what == "return" for what, _ in items) else None
+        returning = any(what == "return" for what, _ in items)
+        short = owner_short(conn, row) if returning else None
+        cannot = cannot_return(conn, row) if returning else None
         found += [
             Waiting(
                 payment_id=row.id,
@@ -1294,6 +1323,7 @@ def waiting(conn: psycopg.Connection[Any], pmc_id: UUID) -> list[Waiting]:
                 company_holds=holds,
                 choose_account=choices,
                 owner_short=short if what == "return" else None,
+                books_hold=rent.cents(cannot.left) if cannot and what == "return" else None,
             )
             for what, owes in items
         ]
@@ -1381,7 +1411,8 @@ class Record(BaseModel):
 @router.post("/{payment_id}/record", status_code=204)
 def record(session: Staff, conn: Conn, payment_id: UUID, body: Record) -> None:
     """Staff record what waits for a payment, once the books take it: the payment (past a hold if
-    they accept it), its return, its partner's fee."""
+    they accept it), its return, its partner's fee. A return or a refund of more than the books
+    still hold of the payment is a 409 in words, recording nothing (P-181)."""
     from pms.api import owner_payments  # it reads this module's helpers; owners pay in online too
 
     row = row_of(conn, payment_id)
@@ -1405,10 +1436,15 @@ def record(session: Staff, conn: Conn, payment_id: UUID, body: Record) -> None:
                 record_payment(conn, row, day, past_hold_by, body.account)
         except psycopg.Error as error:
             raise HTTPException(409, refusal(error)) from None
+    from pms.api import refunds  # a refund that waits for an owner's money
+
+    # A return or a refund of more than the books still hold of the payment: nothing can take it
+    # now, so staff are told why, and nothing is recorded (docs/edge-cases.md P-181).
+    cannot = cannot_return(conn, row) or refunds.cannot_refund(conn, row)
+    if cannot is not None:
+        raise HTTPException(409, cannot.words)
     if body.cover_shortfall:
         assert body.request_id is not None  # the model checks it
-        from pms.api import refunds  # a refund that waits for an owner's money
-
         if "returned" in events:
             cover_return(conn, row, events, body.request_id)
         else:

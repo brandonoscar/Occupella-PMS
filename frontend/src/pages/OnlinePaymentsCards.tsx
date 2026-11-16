@@ -155,7 +155,7 @@ export function OnlinePaymentsWaiting({ refresh }: { refresh: number }) {
                 onConfirm={() => record(`/api/payments/${item.payment_id}/record`, {},
                   () => `Recorded ${money(item.amount)} again.`)}>Try again</AskFirst>
             )}
-            {item.what === "return" && (
+            {item.what === "return" && !item.books_hold && (
               <AskFirst variant="secondary"
                 says={item.owner_id !== null
                   ? "Records the return if the owner's balance now covers it: it comes back out of their account."
@@ -166,7 +166,7 @@ export function OnlinePaymentsWaiting({ refresh }: { refresh: number }) {
                 onConfirm={() => record(`/api/payments/${item.payment_id}/record`, {},
                 () => "Recorded what came back.")}>Try again</AskFirst>
             )}
-            {item.what === "refund" && (
+            {item.what === "refund" && !item.books_hold && (
               <AskFirst variant="secondary"
                 says="Books the refund if the owner's balance now covers it: it comes back out of their account."
                 question={`Book the ${money(item.amount)} refund for ${item.memo}? The payments partner already sent it back.`}

@@ -1248,9 +1248,11 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   owed again), then its prepaid rent used since; the tenant's processing fee last, from the
   company's fee account; no NSF fee. An owner short is refused in words unless staff had the
   company cover it; an owner's own payment comes back out of their account, never covered
-  (P-061). What the books can't take yet waits on Banking (`refund`, `refund fee`). The receipt,
-  the tenant ledger (a line 'refund') and the tenant's email (`payment_refund`, while the server
-  sends email) say so. Append-only, audited; the AI role reads both tables.
+  (P-061). What the books can't take yet waits on Banking (`refund`, `refund fee`); one, or a part
+  return, of more than they still hold of the payment (its prepaid rent given back at move-out)
+  is kept, moves nothing and waits saying so (`books_hold`; staff get a 409 in words, P-181).
+  The receipt, the tenant ledger (a line 'refund') and the tenant's email (`payment_refund`,
+  while the server sends email) say so. Append-only, audited; the AI role reads both tables.
 - Autopay (migration 0151, `src/pms/autopay.py`, `src/pms/api/autopay.py`, ADR 0009): a tenant
   sets up autopay of a lease from the portal (Autopay), a fixed amount each month or the balance
   due up to an amount they set (`trust_autopay`), and saves the bank account it pays from on the

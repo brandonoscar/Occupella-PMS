@@ -734,9 +734,10 @@ def test_a_refund_an_owner_cant_cover_when_it_succeeds_waits_for_staff(
     )
 
 
-def test_a_waiting_refund_the_books_no_longer_hold_shows_no_owner_short(
-    stripe_app, conn, app_conn, pmc, lease
-):
+def refund_owner_short(stripe_app, conn, app_conn, pmc, lease):
+    """A $1,500.00 payment through Stripe, refunded whole: the refund pending at Stripe while the
+    owner draws their money out, then Stripe says it succeeded, so it waits for the owner's money.
+    Its payment and the refund's id."""
     browser, _, answers, _ = stripe_app
     payment = pay_by_stripe(stripe_app, conn, app_conn, pmc, lease, "1500.00")
     answers[("POST", "/refunds")] = stripe_refund(payment, 150000, "pending")
@@ -745,17 +746,28 @@ def test_a_waiting_refund_the_books_no_longer_hold_shows_no_owner_short(
     draw_owner(conn, pmc.pmc_id, pmc.owners[0].account, f"draw/{uuid4()}", held, datetime.now(UTC))
     said = stripe_refund(payment, 150000, "succeeded", pending["id"])
     ok(stripe_report(browser, "refund.updated", said))
+    return payment, pending["id"]
 
-    def refunds_waiting():
-        waiting = ok(browser.get("/api/payments/waiting"))
-        return [(w["amount"], w["owner_short"]) for w in waiting if w["what"] == "refund"]
 
+def refunds_waiting(browser):
+    waiting = ok(browser.get("/api/payments/waiting"))
+    return [
+        (w["amount"], w["owner_short"], w["books_hold"]) for w in waiting if w["what"] == "refund"
+    ]
+
+
+def test_a_waiting_refund_the_books_no_longer_hold_shows_no_owner_short(
+    stripe_app, conn, app_conn, pmc, lease
+):
+    browser = stripe_app[0]
+    refund_owner_short(stripe_app, conn, app_conn, pmc, lease)
     # Its 250.00 of prepaid rent comes back first, the owner's 1,250.00 after: all short.
-    assert refunds_waiting() == [("1500.00", "1250.00")]
+    assert refunds_waiting(browser) == [("1500.00", "1250.00", None)]
     # The prepaid rent went back to the tenant at move-out: the books no longer hold all the
-    # refund gives back, so no shortfall is shown for the company to cover.
+    # refund gives back, so no shortfall is shown for the company to cover, and it says so
+    # (docs/edge-cases.md P-181).
     assert moved_out(browser, lease)["prepaid_returned"] == "250.00"
-    assert refunds_waiting() == [("1500.00", None)]
+    assert refunds_waiting(browser) == [("1500.00", None, "1250.00")]
 
 
 def test_a_cover_the_books_refuse_for_a_waiting_refund_is_refused_in_words(
@@ -993,29 +1005,174 @@ def test_a_part_return_an_owner_cant_cover_waits_until_the_company_covers_exactl
     ).fetchall() == [(Decimal("200.00"),)]
 
 
-def test_a_part_return_the_books_no_longer_hold_shows_no_owner_short(
-    stripe_app, conn, app_conn, pmc, lease
-):
-    browser, _, _, _ = stripe_app
-    pay_by_stripe(stripe_app, conn, app_conn, pmc, lease, "1500.00")
+def part_return_owner_short(stripe_app, conn, app_conn, pmc, lease):
+    """A $1,500.00 payment through Stripe, its owner's money drawn out, then a dispute for
+    $1,400.00 of it, which waits for the owner's money. The payment."""
+    browser = stripe_app[0]
+    payment = pay_by_stripe(stripe_app, conn, app_conn, pmc, lease, "1500.00")
     held = balance(conn, pmc.owners[0].account)
     draw_owner(conn, pmc.pmc_id, pmc.owners[0].account, f"draw/{uuid4()}", held, datetime.now(UTC))
-    dispute = {
+    ok(stripe_report(browser, "charge.dispute.created", part_dispute()))
+    return payment
+
+
+def part_dispute():
+    """A dispute for $1,400.00 of the $1,500.00 payment PI paid."""
+    return {
         "id": "du_gone",
         "payment_intent": PI,
         "amount": 140000,
         "status": "needs_response",
         "balance_transactions": [{"amount": -140000, "fee": 1500}],
     }
-    ok(stripe_report(browser, "charge.dispute.created", dispute))
 
-    def returns_waiting():
-        waiting = ok(browser.get("/api/payments/waiting"))
-        return [w["owner_short"] for w in waiting if w["what"] == "return"]
 
+def returns_waiting(browser):
+    waiting = ok(browser.get("/api/payments/waiting"))
+    return [(w["owner_short"], w["books_hold"]) for w in waiting if w["what"] == "return"]
+
+
+def test_a_part_return_the_books_no_longer_hold_shows_no_owner_short(
+    stripe_app, conn, app_conn, pmc, lease
+):
+    browser = stripe_app[0]
+    part_return_owner_short(stripe_app, conn, app_conn, pmc, lease)
     # The disputed 1,400.00: the payment's 250.00 of prepaid rent, then 1,150.00 of the owner's.
-    assert returns_waiting() == ["1150.00"]
+    assert returns_waiting(browser) == [("1150.00", None)]
     # The prepaid rent went back to the tenant at move-out: the books no longer hold all that
-    # came back, so no shortfall is shown for the company to cover.
+    # came back, so no shortfall is shown for the company to cover, and it says so (P-181).
     assert moved_out(browser, lease)["prepaid_returned"] == "250.00"
-    assert returns_waiting() == [None]
+    assert returns_waiting(browser) == [(None, "1250.00")]
+
+
+# --- a refund or a part return of more than the books still hold of a payment (P-181) ----------
+
+# The books hold $1,250.00 of the $1,500.00 payment once its prepaid rent went back at move-out.
+BOOKS_HOLD = (
+    "the books hold $1,250.00 of this payment to give back: the rest of its prepaid rent was used"
+    " elsewhere since"
+)
+
+
+def books_unchanged(conn, pmc):
+    """What a refusal must leave as it was: every posting of the company, and its advances."""
+    return conn.execute(
+        "SELECT (SELECT count(*) FROM pgledger_transfers AS t JOIN trust_ledger_accounts AS a"
+        "        ON a.ledger_account_id = t.to_account_id WHERE a.pmc_id = %(pmc)s),"
+        "       (SELECT count(*) FROM trust_company_advances WHERE pmc_id = %(pmc)s),"
+        "       (SELECT count(*) FROM trust_charges WHERE pmc_id = %(pmc)s)",
+        {"pmc": pmc.pmc_id},
+    ).fetchone()
+
+
+@pytest.mark.parametrize("cover", [False, True], ids=["try again", "cover the shortfall"])
+def test_staff_booking_a_refund_the_books_no_longer_hold_are_told_why_and_nothing_moves(
+    stripe_app, conn, app_conn, pmc, lease, cover
+):
+    browser = stripe_app[0]
+    payment, _ = refund_owner_short(stripe_app, conn, app_conn, pmc, lease)
+    moved_out(browser, lease)
+    before = books_unchanged(conn, pmc)
+    body = {"cover_shortfall": True, "request_id": str(uuid4())} if cover else {}
+    refused(browser.post(f"/api/payments/{payment}/record", json=body), 409, BOOKS_HOLD)
+    assert books_unchanged(conn, pmc) == before
+    assert refunds_waiting(browser) == [("1500.00", None, "1250.00")]
+
+
+@pytest.mark.parametrize("cover", [False, True], ids=["try again", "cover the shortfall"])
+def test_staff_recording_a_part_return_the_books_no_longer_hold_are_told_why_and_nothing_moves(
+    stripe_app, conn, app_conn, pmc, lease, cover
+):
+    browser = stripe_app[0]
+    payment = part_return_owner_short(stripe_app, conn, app_conn, pmc, lease)
+    moved_out(browser, lease)
+    before = books_unchanged(conn, pmc)
+    body = {"cover_shortfall": True, "request_id": str(uuid4())} if cover else {}
+    refused(browser.post(f"/api/payments/{payment}/record", json=body), 409, BOOKS_HOLD)
+    assert books_unchanged(conn, pmc) == before
+    assert returns_waiting(browser) == [(None, "1250.00")]
+
+
+def stripe_refunds_list(payment, cents, refund_id):
+    return {"object": "list", "data": [stripe_refund(payment, cents, "succeeded", refund_id)]}
+
+
+@pytest.mark.parametrize("kind", ["refund.updated", "charge.refunded"])
+def test_stripe_saying_a_refund_succeeded_after_the_books_gave_its_prepaid_rent_back_is_kept(
+    stripe_app, conn, app_conn, pmc, lease, kind
+):
+    """Stripe's report is acknowledged and kept, so it isn't sent again for days; nothing moves,
+    and the refund waits on Banking saying why."""
+    browser, _, answers, _ = stripe_app
+    payment = pay_by_stripe(stripe_app, conn, app_conn, pmc, lease, "1500.00")
+    answers[("POST", "/refunds")] = stripe_refund(payment, 150000, "pending")
+    pending = ok(refund(browser, payment, "1500.00"), 201)
+    moved_out(browser, lease)
+    before = books_unchanged(conn, pmc)
+    if kind == "charge.refunded":
+        answers[("GET", "/refunds")] = stripe_refunds_list(payment, 150000, pending["id"])
+        subject = {"id": "ch_test_1", "object": "charge", "payment_intent": PI}
+    else:
+        subject = stripe_refund(payment, 150000, "succeeded", pending["id"])
+    for _ in range(2):  # again: nothing more
+        assert ok(stripe_report(browser, kind, subject)) == {"recorded": True}
+    assert conn.execute(
+        "SELECT outcome FROM trust_refund_outcomes WHERE refund_id = %s", (pending["id"],)
+    ).fetchall() == [("succeeded",)]
+    assert books_unchanged(conn, pmc) == before
+    assert refunds_waiting(browser) == [("1500.00", None, "1250.00")]
+
+
+def test_stripe_saying_part_of_a_payment_came_back_after_its_prepaid_rent_went_back_is_kept(
+    stripe_app, conn, app_conn, pmc, lease
+):
+    browser = stripe_app[0]
+    payment = pay_by_stripe(stripe_app, conn, app_conn, pmc, lease, "1500.00")
+    moved_out(browser, lease)
+    owner = balance(conn, pmc.owners[0].account)
+    for _ in range(2):  # again: nothing more
+        report = stripe_report(browser, "charge.dispute.created", part_dispute())
+        assert ok(report) == {"recorded": True}
+    assert conn.execute(
+        "SELECT returned_amount FROM trust_online_payment_events"
+        " WHERE payment_id = %s AND kind = 'returned'",
+        (payment,),
+    ).fetchall() == [(Decimal("1400.00"),)]
+    # Nothing came off the lease or the owner's account: the return waits, saying why.
+    assert balance(conn, pmc.owners[0].account) == owner
+    assert f"bounce/payment/{payment}" not in posted_keys(conn, pmc)
+    assert returns_waiting(browser) == [(None, "1250.00")]
+
+
+def posted_keys(conn, pmc):
+    return {
+        key
+        for (key,) in conn.execute(
+            "SELECT idempotency_key FROM trust_idempotency_keys WHERE pmc_id = %s", (pmc.pmc_id,)
+        ).fetchall()
+    }
+
+
+def test_the_nightly_look_up_keeps_a_refund_the_books_no_longer_hold(
+    stripe_app, conn, app_conn, pmc, lease
+):
+    from pms import look_ups
+
+    browser, _, answers, _ = stripe_app
+    payment = pay_by_stripe(stripe_app, conn, app_conn, pmc, lease, "1500.00")
+    answers[("POST", "/refunds")] = stripe_refund(payment, 150000, "pending")
+    pending = ok(refund(browser, payment, "1500.00"), 201)
+    moved_out(browser, lease)
+    before = books_unchanged(conn, pmc)
+    answers[("GET", "/refunds/re_test_1")] = stripe_refund(
+        payment, 150000, "succeeded", pending["id"]
+    )
+    resolver = payments.Resolver(payments.StripePartner("sk_test_not_real", SECRET))
+    looked = look_ups.look_up_waiting(conn, resolver, [pmc.pmc_id], now=datetime.now(UTC) + 8 * DAY)
+    # Recorded, so it isn't asked again every night; nothing moved, and it waits saying why.
+    assert (looked.asked, looked.recorded) == (1, 1)
+    assert conn.execute(
+        "SELECT outcome FROM trust_refund_outcomes WHERE refund_id = %s", (pending["id"],)
+    ).fetchall() == [("succeeded",)]
+    assert books_unchanged(conn, pmc) == before
+    assert refunds_waiting(browser) == [("1500.00", None, "1250.00")]

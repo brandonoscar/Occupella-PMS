@@ -67,6 +67,9 @@ export type Waiting = {
   // A return its owners' accounts can't take: what they are short together, which the company may
   // cover from its own money, the owner owing it back (docs/edge-cases.md M-060).
   owner_short?: string | null;
+  // A return or a refund of more than the books still hold of the payment, its prepaid rent given
+  // back at move-out since: what they hold of it. Nothing covers it (docs/edge-cases.md P-181).
+  books_hold?: string | null;
   // The refund waiting, for what "refund" and "refund fee".
   refund_id?: string | null;
 };
@@ -103,9 +106,18 @@ export function payable(text: string): boolean {
   return /^\d{1,6}(\.\d{1,2})?$/.test(text.trim()) && /[1-9]/.test(text);
 }
 
+// Why a return or a refund can't be booked at all: the books hold less of the payment than it gives
+// back (docs/edge-cases.md P-181).
+function booksHoldLine(item: Waiting): string {
+  return `the books hold only ${money(item.books_hold ?? "0")} of this ${money(item.amount)} payment,`
+    + " as the rest of its prepaid rent went back to the tenant or was used since";
+}
+
 // What waits for staff, in words.
 export function waitingLine(item: Waiting): string {
   const owners = item.owner_id !== null;
+  if (item.what === "return" && item.books_hold) return `Came back, not undone yet: ${booksHoldLine(item)}`;
+  if (item.what === "refund" && item.books_hold) return `Refunded to the tenant, not in the books yet: ${booksHoldLine(item)}`;
   switch (item.what) {
     case "payment":
       if (item.choose_account.length > 0) {

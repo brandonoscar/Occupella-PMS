@@ -67,6 +67,11 @@ describe("online payments", () => {
     expect(waitingLine({ ...WAITING, what: "refund", company_owes: null, owner_id: "o1" })).toContain(
       "Refunded to the owner, not taken out of their account yet",
     );
+    // More than the books still hold of the payment (docs/edge-cases.md P-181).
+    const held = { ...WAITING, company_owes: null, amount: "1500.00", books_hold: "1250.00" };
+    const why = "the books hold only $1,250.00 of this $1,500.00 payment, as the rest of its prepaid rent went back to the tenant or was used since";
+    expect(waitingLine({ ...held, what: "refund" })).toBe(`Refunded to the tenant, not in the books yet: ${why}`);
+    expect(waitingLine({ ...held, what: "return" })).toBe(`Came back, not undone yet: ${why}`);
     expect(waitingLine({ ...WAITING, what: "refund fee" })).toBe(
       "The tenant's $5.00 processing fee was refunded; the company's fee account holds $1.25",
     );

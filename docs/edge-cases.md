@@ -2,7 +2,7 @@
 
 What can happen to a company on this PMS that it must be ready for, each case with what the PMS
 does about it, whether a test proves it, and how much harm it would do. Eight areas, one table
-each, 1202 cases in all, each table ranked by risk (high first), then open before guarded
+each, 1203 cases in all, each table ranked by risk (high first), then open before guarded
 before tested. The founder asked for it on 2026-11-05, toward a thousand cases and a graceful
 answer in the portal for everything that can fail.
 
@@ -28,12 +28,12 @@ answer in the portal for everything that can fail.
 | [Money and the ledger](#money-and-the-ledger) | 157 | 127 | 8 | 22 | 0 |
 | [Dates, time zones and calendars](#dates-time-zones-and-calendars) | 164 | 102 | 15 | 47 | 1 |
 | [Concurrency and retries](#concurrency-and-retries) | 144 | 77 | 30 | 37 | 0 |
-| [Partners and outside services down, slow or wrong](#partners-and-outside-services-down-slow-or-wrong) | 180 | 102 | 12 | 66 | 1 |
+| [Partners and outside services down, slow or wrong](#partners-and-outside-services-down-slow-or-wrong) | 181 | 103 | 12 | 66 | 1 |
 | [Bad files and imports](#bad-files-and-imports) | 154 | 74 | 17 | 63 | 0 |
 | [People doing the unexpected, permissions and security](#people-doing-the-unexpected-permissions-and-security) | 170 | 110 | 11 | 49 | 0 |
 | [Hosting, operations and the portal's failure states](#hosting-operations-and-the-portals-failure-states) | 176 | 86 | 14 | 76 | 0 |
 | [The AI link: drafts, events, webhooks and the MCP server](#the-ai-link-drafts-events-webhooks-and-the-mcp-server) | 57 | 40 | 10 | 7 | 0 |
-| **All** | **1202** | **718** | **117** | **367** | **2** |
+| **All** | **1203** | **719** | **117** | **367** | **2** |
 
 ## Open, high risk: the work list
 
@@ -626,6 +626,7 @@ None.
 | P-173 | A Connect report about an account no company connected, or about a payment started on another connected account | 404 (Stripe sends it again); acknowledged and never booked | Tested | tests/api/test_connect_api.py::test_the_platforms_webhook_maps_each_report_to_the_company_that_connected_its_account, ::test_disconnecting_stops_autopays_saved_at_the_account_and_another_accounts_report_never_lands | H |
 | P-174 | Occupella's fee set below what a payment costs the platform, or set to what isn't a fee | The server refuses to start, naming the setting | Tested | tests/test_connect.py::test_a_fee_setting_that_isnt_one_is_refused, ::test_the_server_reads_each_fee_from_its_environment_or_takes_the_default; tests/properties/test_connect_properties.py::test_a_fee_below_cost_check_passes_is_never_below_cost | H |
 | P-175 | The company disconnects its Stripe account, or comes to take payments through another, with autopays saved at the old one | Each stops ('account changed'), its tenant emailed to set it up again; payments started through it still report in | Tested | tests/api/test_connect_api.py::test_disconnecting_stops_autopays_saved_at_the_account_and_another_accounts_report_never_lands, ::test_an_autopay_saved_at_an_account_the_company_replaced_stops_at_its_due_day | H |
+| P-181 | A refund, or a dispute for part of a payment, that gives back more than the books still hold of it (its prepaid rent went back to the tenant at move-out since) | Nothing moves and nothing answers 500: the partner's report (refund.updated, charge.refunded, a part dispute, through a company's own keys, the server's or Connect) and the nightly look-up are kept and acknowledged (`rent.CannotTakeBack` is a refusal for now, `online_payments.REFUSED`); the refund or return waits on Banking saying what the books hold of the payment (`books_hold`, with no Try again or cover offered), and staff's Try again or Cover the shortfall answers 409 in the words a refund request uses ("the books hold $X of this payment to give back..."), recording nothing | Tested | tests/api/test_refunds_api.py::test_staff_booking_a_refund_the_books_no_longer_hold_are_told_why_and_nothing_moves; tests/api/test_refunds_api.py::test_staff_recording_a_part_return_the_books_no_longer_hold_are_told_why_and_nothing_moves; tests/api/test_refunds_api.py::test_stripe_saying_a_refund_succeeded_after_the_books_gave_its_prepaid_rent_back_is_kept; tests/api/test_refunds_api.py::test_stripe_saying_part_of_a_payment_came_back_after_its_prepaid_rent_went_back_is_kept; tests/api/test_refunds_api.py::test_the_nightly_look_up_keeps_a_refund_the_books_no_longer_hold; tests/api/test_connect_api.py::test_a_refund_through_connect_the_books_no_longer_hold_is_kept_and_waits_saying_why; frontend/src/pages/OnlinePaymentsCards.test.tsx | H |
 | P-004 | Stripe slow (up to 20 s a call) while many tenants pay at once | Each checkout holds one of the pool's 10 connections and an open transaction for the whole Stripe call; staff pages then get 503 busy | Open | src/pms/payments.py:183; src/pms/api/app.py:311 (max_size=10); src/pms/api/online_payments.py:334-337 | M |
 | P-005 | Stripe refuses an amount over the account's ACH limit, or another 4xx about the payment itself | Any HTTP refusal reads to the tenant as "We couldn't reach our payments partner"; the real reason is lost and the PMS lets a tenant start up to 100,000.00 | Open | src/pms/payments.py:203-204; src/pms/api/online_payments.py:46, 336-337 | M |
 | P-029 | A dispute whose charge has no payment_intent, or the lookup of it fails | Asks Stripe for /payment_intents/None, fails as PartnerFailed and answers 502 on every retry | Open | src/pms/payments.py:309-311 | M |

@@ -511,11 +511,7 @@ def refuse(conn: psycopg.Connection[Any], payment: Payment, body: NewRefund) -> 
     try:
         plan = rent.plan_take_back(conn, payment.pmc_id, payment.key, part, body.charges)
     except rent.CannotTakeBack as cannot:
-        raise HTTPException(
-            409,
-            f"the books hold ${cannot.left:,.2f} of this payment to give back: the rest of its"
-            " prepaid rent was used elsewhere since",
-        ) from None
+        raise HTTPException(409, cannot.words) from None
     takes = plan.takes()
     short = rent.owners_short(conn, takes)
     if short > 0 and not body.cover_shortfall:
@@ -625,6 +621,7 @@ def waiting(conn: psycopg.Connection[Any], pmc_id: UUID) -> list[op.Waiting]:
         refund = next(r for r in refunds_of(conn, payment_id) if r.id == refund_id)
         what: list[tuple[Literal["refund", "refund fee"], Decimal | None]] = []
         short: str | None = None
+        cannot: rent.CannotTakeBack | None = None
         if payment.owner is not None:
             if op.posted(conn, pmc_id, owner_refund_key(refund_id)):
                 continue
@@ -639,6 +636,7 @@ def waiting(conn: psycopg.Connection[Any], pmc_id: UUID) -> list[op.Waiting]:
             if not op.posted(conn, pmc_id, refund_key(refund_id)):
                 what.append(("refund", None))
                 short = owner_short(conn, payment, refund)
+                cannot = cannot_book(conn, payment, refund)
             elif fee_part(conn, payment, refund) > 0 and not op.posted(
                 conn, pmc_id, fee_key(refund_id)
             ):
@@ -657,26 +655,53 @@ def waiting(conn: psycopg.Connection[Any], pmc_id: UUID) -> list[op.Waiting]:
                 bank_account_id=bank,
                 company_holds=holds,
                 owner_short=short,
+                books_hold=None if cannot is None else rent.cents(cannot.left),
             )
             for kind, owes in what
         ]
     return items
 
 
+def plan_of(conn: psycopg.Connection[Any], payment: Payment, refund: Refund) -> rent.TakeBackPlan:
+    """How a tenant's refund would come back out of the books now (rent.plan_take_back), or
+    CannotTakeBack when they hold less of the payment than it gives back."""
+    return rent.plan_take_back(
+        conn, payment.pmc_id, payment.key, rent_part(conn, payment, refund.amount), refund.charges
+    )
+
+
 def owner_short(conn: psycopg.Connection[Any], payment: Payment, refund: Refund) -> str | None:
     """What the owners' accounts would be short if a tenant's refund were booked now."""
     try:
-        plan = rent.plan_take_back(
-            conn,
-            payment.pmc_id,
-            payment.key,
-            rent_part(conn, payment, refund.amount),
-            refund.charges,
-        )
+        plan = plan_of(conn, payment, refund)
     except rent.CannotTakeBack:
         return None
     short = rent.owners_short(conn, plan.takes())
     return rent.cents(short) if short > 0 else None
+
+
+def cannot_refund(conn: psycopg.Connection[Any], row: op.Row) -> rent.CannotTakeBack | None:
+    """Why the first refund of a tenant's payment that succeeded and waits can't be booked at all
+    now: the books hold less of the payment than it gives back, its prepaid rent given back at
+    move-out since (docs/edge-cases.md P-181). Nothing covers that: None when it can be, or none
+    waits."""
+    refund = waiting_refund(conn, row.id)
+    if refund is None:
+        return None
+    payment = payment_of(conn, row.id)
+    assert payment is not None
+    return cannot_book(conn, payment, refund)
+
+
+def cannot_book(
+    conn: psycopg.Connection[Any], payment: Payment, refund: Refund
+) -> rent.CannotTakeBack | None:
+    """Why a tenant's refund can't be booked at all now (CannotTakeBack), or None."""
+    try:
+        plan_of(conn, payment, refund)
+    except rent.CannotTakeBack as cannot:
+        return cannot
+    return None
 
 
 def waiting_refund(conn: psycopg.Connection[Any], payment_id: UUID) -> Refund | None:
