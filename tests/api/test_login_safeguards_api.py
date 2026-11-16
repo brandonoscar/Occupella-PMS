@@ -13,7 +13,7 @@ from helpers import add_staff, add_unit, open_lease
 from people import PASSWORD, accept, join_as_staff, join_as_tenant, tenant_of
 
 from pms import email
-from pms.api.app import create_app
+from pms.api.app import TAKEN_NO_EMAIL, create_app
 
 NEW_PASSWORD = "another long synthetic passphrase"
 
@@ -365,6 +365,31 @@ def test_only_an_admin_approves(client, other_client, conn, app_conn, pmc, admin
         assert nobody.get("/api/invites/requests").status_code == 401
         approving = nobody.post(f"/api/invites/requests/{asked['waiting_for']}/approve", json={})
         assert approving.status_code == 401
+
+
+def test_a_request_waiting_isnt_approved_once_the_server_sends_no_email(
+    client, other_client, conn, app_conn, pmc, admin, kept, two_admins
+):
+    second, broker = two_admins
+    asked = ok(reinvite(client, broker), 202)
+    invites = conn.execute("SELECT count(*) FROM trust_invites").fetchone()[0]
+    # The approving admin's server sends no email now: the invite would go nowhere, as it is
+    # never shown, so the approval is refused in words and nothing is recorded.
+    other_client.app.state.email = None
+    approving = other_client.post(f"/api/invites/requests/{asked['waiting_for']}/approve", json={})
+    assert (approving.status_code, approving.json()["detail"]) == (409, TAKEN_NO_EMAIL["staff"])
+    assert conn.execute(
+        "SELECT count(*) FROM trust_staff_invite_approvals WHERE request_id = %s",
+        (asked["waiting_for"],),
+    ).fetchone() == (0,)
+    assert conn.execute("SELECT count(*) FROM trust_invites").fetchone()[0] == invites
+    assert [m for m in kept.sent if m.to == broker.email and "/invite#" in m.body] == []
+    # It still waits, and is approved once email is back.
+    assert [r["id"] for r in ok(other_client.get("/api/invites/requests"))] == [
+        asked["waiting_for"]
+    ]
+    other_client.app.state.email = kept
+    ok(other_client.post(f"/api/invites/requests/{asked['waiting_for']}/approve", json={}), 201)
 
 
 def test_a_malformed_or_unknown_request_is_refused(client, conn, app_conn, pmc, admin, kept):

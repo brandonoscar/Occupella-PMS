@@ -12,15 +12,18 @@ import hashlib
 import hmac
 import io
 import json
+import logging
 import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from uuid import uuid4
 
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
 from helpers import (
     add_nsf_fee_policy,
+    add_tenant,
     add_unit,
     balance,
     charge,
@@ -112,6 +115,24 @@ def owed(conn, lease):
     return conn.execute("SELECT trust_lease_owed(%s)", (lease,)).fetchone()[0]
 
 
+def moved_out(client, lease):
+    """The lease ended yesterday and its tenants' deposits went back today, with the prepaid rent
+    they held (M-072): what the return says."""
+    ok(client.post(f"/api/move-out/{lease}/end", json={"ends_on": str(TODAY - DAY)}), 204)
+    return ok(
+        client.post(
+            f"/api/move-out/{lease}/return", json={"request_id": str(uuid4()), "on": str(TODAY)}
+        ),
+        201,
+    )
+
+
+def refunds_of(conn, pmc):
+    return conn.execute(
+        "SELECT count(*) FROM trust_refunds WHERE pmc_id = %s", (pmc.pmc_id,)
+    ).fetchone()[0]
+
+
 @pytest.fixture
 def online(client, tenant_client, conn, app_conn, pmc, lease):
     """Staff with every role, payments online on, and the tenant signed in."""
@@ -187,6 +208,44 @@ def test_never_more_than_is_left_and_only_a_payment_in_the_books(
     )["id"]
     refused(refund(client, waiting, "5.00"), 409, "isn't in the books yet")
     refused(refund(client, uuid4(), "5.00"), 404)
+
+
+def test_a_refund_of_prepaid_rent_given_back_at_move_out_says_what_the_books_still_hold(
+    client, tenant_client, conn, pmc, lease, online
+):
+    payment = paid_online(client, tenant_client, lease, "1500.00")
+    # 1,250.00 paid the rent and the fee; the 250.00 held as prepaid rent went back to the
+    # tenant with their deposit at move-out, so the books hold only 1,250.00 of the payment.
+    assert moved_out(client, lease)["prepaid_returned"] == "250.00"
+    owner = balance(conn, pmc.owners[0].account)
+    refused(
+        refund(client, payment, "1500.00"),
+        409,
+        "the books hold $1,250.00 of this payment to give back: the rest of its prepaid rent was"
+        " used elsewhere since",
+    )
+    # Refused before the partner was asked: nothing recorded, nothing moved.
+    assert refunds_of(conn, pmc) == 0
+    assert balance(conn, pmc.owners[0].account) == owner
+    # What the books hold of it still comes back.
+    assert ok(refund(client, payment, "1250.00"), 201)["booked"]
+    assert balance(conn, pmc.owners[0].account) == owner - Decimal("1250.00")
+
+
+def test_past_the_apps_own_count_the_database_refuses_more_than_was_paid_before_the_partner(
+    client, tenant_client, conn, pmc, lease, online, monkeypatch
+):
+    from pms.api import refunds as refund_api
+
+    payment = paid_online(client, tenant_client, lease, "500.00")
+    # The app's own count missed it (as a report landing in between could make it): the row the
+    # route tries first, then undoes, is the database's check, before any partner is asked.
+    monkeypatch.setattr(refund_api, "refuse", lambda *_: None)
+    asked: list = []
+    monkeypatch.setattr(refund_api, "ask", lambda *call: asked.append(call))
+    refused(refund(client, payment, "500.01"), 409, "is left to refund; $500.01 is more")
+    assert asked == []
+    assert refunds_of(conn, pmc) == 0
 
 
 def test_bad_input_and_who_may_refund(
@@ -334,17 +393,23 @@ def stripe_report(browser, kind, subject):
 def paid_by_stripe(stripe_app, conn, app_conn, pmc, lease):
     """A tenant's $1,250.00 paid through Stripe Checkout (its PaymentIntent PI),
     which paid the lease's rent and fee."""
+    return pay_by_stripe(stripe_app, conn, app_conn, pmc, lease, "1250.00")
+
+
+def pay_by_stripe(stripe_app, conn, app_conn, pmc, lease, amount):
+    """A tenant's payment of `amount` through Stripe Checkout (its PaymentIntent PI), paid, with
+    staff and the tenant signed in and the company's fee account holding enough for Stripe's."""
     browser, tenant_browser, answers, calls = stripe_app
     join_as_staff(browser, conn, app_conn, pmc)
     turn_on(browser)
     answers[("POST", "/checkout/sessions")] = {"id": CS, "url": "https://checkout.test/1"}
     join_as_tenant(tenant_browser, conn, app_conn, pmc)
     payment = ok(
-        tenant_browser.post(f"/api/payments/leases/{lease}/checkout", json={"amount": "1250.00"}),
+        tenant_browser.post(f"/api/payments/leases/{lease}/checkout", json={"amount": amount}),
         201,
     )["id"]
     answers[("GET", f"/payment_intents/{PI}")] = {
-        "amount": 125000,
+        "amount": int(Decimal(amount) * 100),
         "latest_charge": {"balance_transaction": {"fee": 500}},
         "metadata": {"payment_id": payment},
     }
@@ -412,6 +477,33 @@ def test_a_refund_through_stripe_waits_for_stripe_then_books_once(
 
 def client_lease(browser, lease):
     return browser.get(f"/api/leases/{lease}")
+
+
+def test_a_refund_on_its_way_is_told_only_to_the_tenants_the_pms_can_reach(
+    stripe_app, conn, app_conn, pmc
+):
+    """A tenant with no contact email and no login is skipped; the other on the lease is told."""
+    browser, _, answers, _ = stripe_app
+    prop = pmc.owners[0].property_id
+    unreachable = add_tenant(conn, pmc.pmc_id, prop, "Tenant 2")
+    reached = tenant_of(conn, pmc)
+    shared = open_lease(
+        conn,
+        pmc.pmc_id,
+        add_unit(conn, pmc.pmc_id, prop),
+        TODAY - 60 * DAY,
+        None,
+        "1200.00",
+        [reached, unreachable],
+    )
+    charge(conn, pmc.pmc_id, shared, TODAY - 10 * DAY, "1200.00")
+    payment = pay_by_stripe(stripe_app, conn, app_conn, pmc, shared, "1200.00")
+    answers[("POST", "/refunds")] = stripe_refund(payment, 10000, "pending")
+    ok(refund(browser, payment, "100.00"), 201)
+    assert conn.execute(
+        "SELECT tenant_id, subject FROM trust_emails WHERE kind = 'payment_refund' AND pmc_id = %s",
+        (pmc.pmc_id,),
+    ).fetchall() == [(reached, "A refund of $100.00 is on its way")]
 
 
 def test_a_refund_stripe_says_failed_moves_nothing_and_can_be_asked_again(
@@ -566,6 +658,46 @@ def test_the_nightly_look_up_books_a_refund_stripe_sent_no_word_of(
     assert (looked.asked, looked.unanswered) == (1, 1)
 
 
+def test_the_nightly_look_up_carries_on_past_a_refund_it_cant_record(
+    stripe_app, paid_by_stripe, conn, pmc, monkeypatch, caplog
+):
+    from pms import look_ups
+    from pms.api import refunds as refund_api
+
+    browser, _, answers, _ = stripe_app
+    payment = paid_by_stripe
+    answers[("POST", "/refunds")] = stripe_refund(payment, 10000, "pending", ref="re_test_1")
+    first = ok(refund(browser, payment, "100.00"), 201)
+    answers[("POST", "/refunds")] = stripe_refund(payment, 2000, "pending", ref="re_test_2")
+    second = ok(refund(browser, payment, "20.00"), 201)
+    owner = balance(conn, pmc.owners[0].account)
+    for asked, cents, ref in ((first, 10000, "re_test_1"), (second, 2000, "re_test_2")):
+        answers[("GET", f"/refunds/{ref}")] = stripe_refund(
+            payment, cents, "succeeded", asked["id"], ref=ref
+        )
+    recording = refund_api.record
+
+    def fails_on_the_first(conn, said, partner, pmc_id=None):
+        if said.ref == "re_test_1":
+            raise RuntimeError("a synthetic failure recording it")
+        return recording(conn, said, partner, pmc_id)
+
+    monkeypatch.setattr(refund_api, "record", fails_on_the_first)
+    resolver = payments.Resolver(payments.StripePartner("sk_test_not_real", SECRET))
+    with caplog.at_level(logging.ERROR, logger="pms.look_ups"):
+        looked = look_ups.look_up_waiting(
+            conn, resolver, [pmc.pmc_id], now=datetime.now(UTC) + 8 * DAY
+        )
+    # The one it couldn't record is logged and left for tomorrow; the run went on to the next.
+    assert (looked.asked, looked.recorded) == (2, 1)
+    assert f"recording what the partner said of refund {first['id']} failed" in caplog.text
+    assert conn.execute(
+        "SELECT refund_id::text, outcome FROM trust_refund_outcomes WHERE pmc_id = %s",
+        (pmc.pmc_id,),
+    ).fetchall() == [(second["id"], "succeeded")]
+    assert balance(conn, pmc.owners[0].account) == owner - Decimal("20.00")
+
+
 def test_a_refund_an_owner_cant_cover_when_it_succeeds_waits_for_staff(
     stripe_app, paid_by_stripe, conn, pmc
 ):
@@ -600,6 +732,62 @@ def test_a_refund_an_owner_cant_cover_when_it_succeeds_waits_for_staff(
         409,
         "hasn't said this payment came back",
     )
+
+
+def test_a_waiting_refund_the_books_no_longer_hold_shows_no_owner_short(
+    stripe_app, conn, app_conn, pmc, lease
+):
+    browser, _, answers, _ = stripe_app
+    payment = pay_by_stripe(stripe_app, conn, app_conn, pmc, lease, "1500.00")
+    answers[("POST", "/refunds")] = stripe_refund(payment, 150000, "pending")
+    pending = ok(refund(browser, payment, "1500.00"), 201)
+    held = balance(conn, pmc.owners[0].account)
+    draw_owner(conn, pmc.pmc_id, pmc.owners[0].account, f"draw/{uuid4()}", held, datetime.now(UTC))
+    said = stripe_refund(payment, 150000, "succeeded", pending["id"])
+    ok(stripe_report(browser, "refund.updated", said))
+
+    def refunds_waiting():
+        waiting = ok(browser.get("/api/payments/waiting"))
+        return [(w["amount"], w["owner_short"]) for w in waiting if w["what"] == "refund"]
+
+    # Its 250.00 of prepaid rent comes back first, the owner's 1,250.00 after: all short.
+    assert refunds_waiting() == [("1500.00", "1250.00")]
+    # The prepaid rent went back to the tenant at move-out: the books no longer hold all the
+    # refund gives back, so no shortfall is shown for the company to cover.
+    assert moved_out(browser, lease)["prepaid_returned"] == "250.00"
+    assert refunds_waiting() == [("1500.00", None)]
+
+
+def test_a_cover_the_books_refuse_for_a_waiting_refund_is_refused_in_words(
+    stripe_app, paid_by_stripe, conn, pmc, monkeypatch
+):
+    from pms.api import refunds as refund_api
+
+    browser, _, answers, _ = stripe_app
+    payment = paid_by_stripe
+    answers[("POST", "/refunds")] = stripe_refund(payment, 20000, "pending")
+    pending = ok(refund(browser, payment, "200.00"), 201)
+    held = balance(conn, pmc.owners[0].account)
+    draw_owner(conn, pmc.pmc_id, pmc.owners[0].account, f"draw/{uuid4()}", held, datetime.now(UTC))
+    ok(stripe_report(browser, "refund.updated", stripe_refund(payment, 20000, "succeeded")))
+
+    def refused_by_the_books(*_, **__):
+        raise psycopg.errors.CheckViolation("trust: the books refuse this refund")
+
+    monkeypatch.setattr(refund_api, "book_tenant", refused_by_the_books)
+    cover = {"cover_shortfall": True, "request_id": str(uuid4())}
+    refused(
+        browser.post(f"/api/payments/{payment}/record", json=cover),
+        409,
+        "the books refuse this refund",
+    )
+    # Nothing covered or booked: the refund still waits for staff.
+    assert balance(conn, pmc.owners[0].account) == 0
+    assert conn.execute(
+        "SELECT count(*) FROM trust_company_advances WHERE pmc_id = %s", (pmc.pmc_id,)
+    ).fetchone() == (0,)
+    waiting = ok(browser.get("/api/payments/waiting"))
+    assert [(w["what"], w["refund_id"]) for w in waiting] == [("refund", pending["id"])]
 
 
 def test_a_tenants_processing_fee_comes_back_last_from_the_company(
@@ -803,3 +991,31 @@ def test_a_part_return_an_owner_cant_cover_waits_until_the_company_covers_exactl
     assert conn.execute(
         "SELECT amount FROM trust_company_advances WHERE pmc_id = %s", (pmc.pmc_id,)
     ).fetchall() == [(Decimal("200.00"),)]
+
+
+def test_a_part_return_the_books_no_longer_hold_shows_no_owner_short(
+    stripe_app, conn, app_conn, pmc, lease
+):
+    browser, _, _, _ = stripe_app
+    pay_by_stripe(stripe_app, conn, app_conn, pmc, lease, "1500.00")
+    held = balance(conn, pmc.owners[0].account)
+    draw_owner(conn, pmc.pmc_id, pmc.owners[0].account, f"draw/{uuid4()}", held, datetime.now(UTC))
+    dispute = {
+        "id": "du_gone",
+        "payment_intent": PI,
+        "amount": 140000,
+        "status": "needs_response",
+        "balance_transactions": [{"amount": -140000, "fee": 1500}],
+    }
+    ok(stripe_report(browser, "charge.dispute.created", dispute))
+
+    def returns_waiting():
+        waiting = ok(browser.get("/api/payments/waiting"))
+        return [w["owner_short"] for w in waiting if w["what"] == "return"]
+
+    # The disputed 1,400.00: the payment's 250.00 of prepaid rent, then 1,150.00 of the owner's.
+    assert returns_waiting() == ["1150.00"]
+    # The prepaid rent went back to the tenant at move-out: the books no longer hold all that
+    # came back, so no shortfall is shown for the company to cover.
+    assert moved_out(browser, lease)["prepaid_returned"] == "250.00"
+    assert returns_waiting() == [None]
