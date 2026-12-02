@@ -293,9 +293,10 @@ def test_a_request_of_a_lease_theyre_not_on_reads_as_not_found(
 def test_a_tenant_who_left_the_lease_takes_nothing_back(client, conn, app_conn, home):
     join_as_tenant(client, conn, app_conn, home.pmc)
     filed = file(client, home)
-    # Tenant 1 leaves the lease Tenant 2 stays on, from yesterday.
+    # Tenant 1 leaves the lease Tenant 2 stays on, today: the request filed today is theirs to
+    # read (a tenant who left reads the lease up to their day, U-100), and takes nothing more.
     conn.execute(
-        "SELECT trust_remove_lease_tenant(%s, %s, %s, current_date - 1, NULL)",
+        "SELECT trust_remove_lease_tenant(%s, %s, %s, current_date, NULL)",
         (home.pmc.pmc_id, home.lease, home.tenant),
     )
 

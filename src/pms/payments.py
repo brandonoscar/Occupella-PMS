@@ -75,6 +75,8 @@ class Event:
     happened_at: datetime
     # The partner's fee for a paid payment, kept out of what it pays into trust.
     fee: Decimal | None = None
+    # A return of part of the payment (a dispute for part of it, P-167): what came back; None, all.
+    amount: Decimal | None = None
 
 
 @dataclass(frozen=True)
@@ -97,6 +99,25 @@ class Saved:
     label: str
     event_id: str
     happened_at: datetime
+
+
+RefundStatus = Literal["pending", "succeeded", "failed"]
+
+
+@dataclass(frozen=True)
+class Refund:
+    """A refund of a payment, as the partner says it stands (migration 20261116000100): asked for
+    by staff through the PMS (`refund_id` names it), or made at the partner (Stripe's dashboard,
+    P-028). Only a succeeded one moves the books."""
+
+    payment_id: UUID
+    # The partner's own id of the refund.
+    ref: str
+    amount: Decimal
+    status: RefundStatus
+    event_id: str
+    happened_at: datetime
+    refund_id: UUID | None = None
 
 
 class PartnerFailed(Exception):
@@ -134,6 +155,21 @@ class Partner(Protocol):
     def charge(self, payment_id: UUID, amount: Decimal, memo: str, account: Account) -> str: ...
 
     def event(self, body: bytes, headers: Mapping[str, str]) -> Event | Saved | None: ...
+
+
+@runtime_checkable
+class Refunds(Protocol):
+    """A partner that refunds a payment it took (the founder, 2026-11-15: refunds happen in
+    Occupella, never in the partner's dashboard), and says later what became of a refund it sent
+    no report of."""
+
+    name: str
+
+    def refund(
+        self, payment_id: UUID, ref: str, amount: Decimal, refund_id: UUID, idempotency_key: str
+    ) -> Refund: ...
+
+    def refund_status(self, payment_id: UUID, ref: str, now: datetime) -> Refund | None: ...
 
 
 def ach_fee(total: Decimal) -> Decimal:
@@ -177,6 +213,27 @@ class FakePartner:
 
     def account_id(self) -> str:
         return "fake"
+
+    def refund(
+        self, payment_id: UUID, ref: str, amount: Decimal, refund_id: UUID, idempotency_key: str
+    ) -> Refund:
+        return fake_refund(payment_id, amount, refund_id)
+
+    def refund_status(self, payment_id: UUID, ref: str, now: datetime) -> Refund | None:
+        return None  # the fake partner's refunds succeed at once
+
+
+def fake_refund(payment_id: UUID, amount: Decimal, refund_id: UUID) -> Refund:
+    """A fake partner's refund: it succeeds at once, as the fake partner's other actions do."""
+    return Refund(
+        payment_id,
+        f"fake_re_{refund_id.hex}",
+        amount,
+        "succeeded",
+        f"fake_refund_{refund_id.hex}",
+        datetime.now(UTC),
+        refund_id,
+    )
 
 
 def fake_saved(autopay_id: UUID, happened_at: datetime) -> Saved:
@@ -318,11 +375,16 @@ class StripePartner:
 
     def event(self, body: bytes, headers: Mapping[str, str]) -> Event | Saved | None:
         """The payment or saved account a report is about (a dispute's fee and close aside)."""
-        return next((i for i in self.items(body, headers) if not isinstance(i, Dispute)), None)
+        return next(
+            (i for i in self.items(body, headers) if not isinstance(i, Dispute | Refund)), None
+        )
 
-    def items(self, body: bytes, headers: Mapping[str, str]) -> list[Event | Saved | Dispute]:
-        """What a signed report says: a payment's report, an autopay's saved account, or a
-        dispute's (the payment returned with its fee, won or lost; P-027, P-030)."""
+    def items(
+        self, body: bytes, headers: Mapping[str, str]
+    ) -> list[Event | Saved | Dispute | Refund]:
+        """What a signed report says: a payment's report, an autopay's saved account, a
+        dispute's (the payment returned with its fee, won or lost; P-027, P-030), or a refund's
+        (migration 20261116000100)."""
         verify_signature(body, headers.get("stripe-signature", ""), self._webhook_secret)
         try:
             report = json.loads(body)
@@ -357,6 +419,8 @@ class StripePartner:
                 return []  # a charge the PMS didn't start through a payment
             intent = self._call("GET", f"/payment_intents/{subject['payment_intent']}", [])
             return list(dispute_items(kind_of, subject, intent, event_id, happened))
+        if kind_of in REFUND_EVENTS:
+            return list(self.refund_reports(kind_of, subject, event_id, happened))
         kind = STRIPE_KINDS.get(kind_of)
         if kind is None:
             return []
@@ -458,6 +522,131 @@ class StripePartner:
             intent = self._call("GET", f"/payment_intents/{ref}", [("expand[]", charge)])
         return looked_up(payment_id, ref, session, intent, now)
 
+    # What a refund is asked with besides its payment and amount (Connect adds its own).
+    refund_extra: tuple[tuple[str, str], ...] = ()
+
+    def intent_of(self, ref: str) -> str:
+        """The PaymentIntent a payment's reference names: itself (an autopay's), or its Checkout
+        Session's."""
+        if not LOOK_UP_REF.match(ref):
+            raise PartnerFailed("the payment's reference isn't one of Stripe's")
+        if ref.startswith("pi_"):
+            return ref
+        session = self._call("GET", f"/checkout/sessions/{ref}", [])
+        intent = session.get("payment_intent") if isinstance(session, dict) else None
+        if isinstance(intent, dict):
+            intent = intent.get("id")
+        if not intent:
+            raise PartnerFailed("Stripe's session has no payment to refund")
+        return str(intent)
+
+    def refund(
+        self, payment_id: UUID, ref: str, amount: Decimal, refund_id: UUID, idempotency_key: str
+    ) -> Refund:
+        """Refunds `amount` of the payment (POST /v1/refunds on its PaymentIntent) under Stripe's
+        retry key, so the same request asked twice is one refund, the PMS's ids in its metadata.
+        Stripe answers whether it succeeded or is pending (a bank refund takes days)."""
+        form = refund_form(self.intent_of(ref), amount, payment_id, refund_id)
+        made = self._call("POST", "/refunds", form + list(self.refund_extra), key=idempotency_key)
+        found = refund_of(made, payment_id, None, datetime.now(UTC))
+        if found is None:
+            raise PartnerFailed("Stripe's refund can't be read")
+        return found
+
+    def refund_status(self, payment_id: UUID, ref: str, now: datetime) -> Refund | None:
+        """What became of a refund Stripe sent no report of (src/pms/look_ups.py)."""
+        if not REFUND_REF.match(ref):
+            return None
+        found = self._call("GET", f"/refunds/{ref}", [])
+        return refund_of(found, payment_id, f"look-up/{ref}", now)
+
+    def refund_reports(
+        self, kind: str, subject: Mapping[str, Any], event_id: str, happened: datetime
+    ) -> list[Refund]:
+        """What a refund's report says: refund.created, refund.updated and refund.failed (and the
+        older charge.refund.updated) carry the refund; charge.refunded the charge, whose refunds
+        are listed. A refund made in Stripe's dashboard (P-028) carries no metadata of the PMS's:
+        its payment is its PaymentIntent's. Nothing for a payment the PMS didn't start."""
+        if kind == "charge.refunded":
+            if not subject.get("payment_intent"):
+                return []
+            listed = self._call(
+                "GET",
+                "/refunds",
+                [("payment_intent", str(subject["payment_intent"])), ("limit", "100")],
+            )
+            refunds = (listed.get("data") or []) if isinstance(listed, dict) else []
+        else:
+            refunds = [subject]
+        found: list[Refund] = []
+        for each in (r for r in refunds if isinstance(r, Mapping)):
+            payment = payment_of(each, None)
+            if payment is None and each.get("payment_intent"):
+                intent = self._call("GET", f"/payment_intents/{each['payment_intent']}", [])
+                payment = payment_of(None, intent)
+            report = refund_of(each, payment, event_id, happened)
+            if report is not None:
+                found.append(report)
+        return found
+
+
+# Stripe's refund reports the PMS reads (migration 20261116000100): refund.* in today's API, and
+# charge.refund.updated and charge.refunded as older versions send them (NOT VERIFIED which of
+# these an account's webhook sends for a dashboard refund; each refund is booked once).
+REFUND_EVENTS = (
+    "charge.refund.updated",
+    "charge.refunded",
+    "refund.created",
+    "refund.failed",
+    "refund.updated",
+)
+# A refund's id as Stripe writes it: nothing else goes in a path.
+REFUND_REF = re.compile(r"^(re|pyr)_[A-Za-z0-9_]{1,200}$")
+# Stripe's refund statuses as the books read them: pending, requires_action and anything new wait.
+REFUND_STATUS: dict[str, RefundStatus] = {
+    "succeeded": "succeeded",
+    "failed": "failed",
+    "canceled": "failed",
+}
+
+
+def refund_form(
+    intent: str, amount: Decimal, payment_id: UUID, refund_id: UUID
+) -> list[tuple[str, str]]:
+    return [
+        ("payment_intent", intent),
+        ("amount", str(int(amount * 100))),
+        ("metadata[payment_id]", str(payment_id)),
+        ("metadata[refund_id]", str(refund_id)),
+    ]
+
+
+def refund_of(
+    subject: Any, payment_id: UUID | None, event_id: str | None, at: datetime
+) -> Refund | None:
+    """A Stripe refund object as a Refund of the PMS's payment; None when it isn't one."""
+    if payment_id is None or not isinstance(subject, dict):
+        return None
+    try:
+        ref = str(subject["id"])[:200]
+        amount = cents_of(subject["amount"])
+    except (KeyError, TypeError, ValueError) as failed:
+        raise PartnerFailed(f"Stripe's refund can't be read: {failed}") from None
+    ours = (subject.get("metadata") or {}).get("refund_id")
+    try:
+        refund_id = UUID(str(ours)) if ours else None
+    except ValueError:
+        refund_id = None
+    return Refund(
+        payment_id,
+        ref,
+        amount,
+        REFUND_STATUS.get(str(subject.get("status")), "pending"),
+        (event_id or f"refund/{ref}")[:200],
+        at,
+        refund_id,
+    )
+
 
 DisputeKind = Literal["opened", "won", "lost"]
 
@@ -507,7 +696,7 @@ def dispute_items(
     taken, back = dispute_fees(subject)
     if kind == "charge.dispute.created":
         return [
-            Event(payment, "returned", event_id, at),
+            Event(payment, "returned", event_id, at, amount=disputed_part(subject, intent)),
             Dispute(payment, dispute_id, "opened", taken, event_id, at),
         ]
     status = subject.get("status")
@@ -520,6 +709,16 @@ def dispute_items(
     return []
 
 
+def disputed_part(subject: Mapping[str, Any], intent: Any) -> Decimal | None:
+    """What a dispute is for when it is part of its payment (P-167); None when it is for all of
+    it, or Stripe didn't say."""
+    try:
+        disputed, whole = int(subject["amount"]), int(intent["amount"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return cents_of(disputed) if 0 < disputed < whole else None
+
+
 @runtime_checkable
 class ReadsAll(Protocol):
     """A partner whose one report may say more than one thing: a dispute opened is the payment
@@ -527,7 +726,9 @@ class ReadsAll(Protocol):
 
     name: str
 
-    def items(self, body: bytes, headers: Mapping[str, str]) -> list[Event | Saved | Dispute]: ...
+    def items(
+        self, body: bytes, headers: Mapping[str, str]
+    ) -> list[Event | Saved | Dispute | Refund]: ...
 
 
 @dataclass(frozen=True)
@@ -602,6 +803,8 @@ STRIPE_EVENTS = tuple(
             # A dispute that closes: won, the money comes back (P-027).
             "charge.dispute.closed",
             "charge.dispute.funds_reinstated",
+            # A refund: asked for through the PMS, or made in Stripe's dashboard (P-028).
+            *REFUND_EVENTS,
         }
     )
 )
@@ -823,6 +1026,39 @@ def seal_keys(row: UUID, secret_key: str, webhook_secret: str, key: bytes) -> tu
     )
 
 
+# A company's operating trust bank accounts, oldest first: each Stripe account pays out to one.
+OPERATING_BANKS = (
+    "SELECT id FROM trust_bank_accounts WHERE pmc_id = %s AND kind = 'operating'"
+    " ORDER BY created_at, id"
+)
+# The trust bank account an admin chose for the company's Stripe keys to pay out to (P-034).
+KEYS_BANK = (
+    "SELECT bank_account_id FROM trust_payment_key_banks WHERE pmc_id = %s"
+    " ORDER BY created_at DESC, id DESC LIMIT 1"
+)
+
+# Why a trust bank account takes no payment online, in a word the portals show as "off": no
+# Stripe account takes its payments (Connect has none for it, or the company's Stripe keys pay out
+# to another), or Stripe pays out to another bank account than it (docs/edge-cases.md P-034,
+# P-169). "off": nothing takes payments online at all.
+BankWhy = Literal["off", "no stripe account", "payout bank doesn't match"]
+
+
+def operating_banks(conn: psycopg.Connection[Any], pmc_id: UUID) -> list[UUID]:
+    return [row[0] for row in conn.execute(OPERATING_BANKS, (pmc_id,)).fetchall()]
+
+
+def keys_bank(conn: psycopg.Connection[Any], pmc_id: UUID) -> UUID | None:
+    """The trust bank account one Stripe account's keys (the company's own, or the server's) pay
+    out to: the company's only operating account, else the one an admin chose; None when it has
+    several and chose none."""
+    banks = operating_banks(conn, pmc_id)
+    if len(banks) == 1:
+        return banks[0]
+    row = conn.execute(KEYS_BANK, (pmc_id,)).fetchone()
+    return None if row is None or row[0] not in banks else UUID(str(row[0]))
+
+
 def many_companies(conn: psycopg.Connection[Any]) -> bool:
     """Whether the database holds more than one company."""
     row = conn.execute("SELECT count(*) FROM (SELECT 1 FROM trust_pmcs LIMIT 2) AS two").fetchone()
@@ -890,11 +1126,37 @@ class Resolver:
             return self.server
         return None if many_companies(conn) else self.server
 
-    def for_pmc(self, conn: psycopg.Connection[Any], pmc_id: UUID) -> Partner | None:
+    def keys_partner(self, conn: psycopg.Connection[Any], pmc_id: UUID) -> Partner | None:
+        """The company's own keys, else the server's partner where it serves the company."""
         own = self.own(conn, pmc_id)
         if own is False:
             return None
         return own if own is not None else self.server_for(conn)
+
+    def for_pmc(self, conn: psycopg.Connection[Any], pmc_id: UUID) -> Partner | None:
+        """Whether, and through what, the company takes any payment online: what Settings shows.
+        Each payment goes through its trust bank account's partner (`for_bank`)."""
+        return self.keys_partner(conn, pmc_id)
+
+    def for_bank(
+        self, conn: psycopg.Connection[Any], pmc_id: UUID, bank_id: UUID | None
+    ) -> Partner | None:
+        """The partner taking the payments whose money goes to a trust bank account. One Stripe
+        account pays out to one bank account, so keys (the company's own, or the server's) take
+        only the payments of the bank account they pay out to (`keys_bank`); the fake partner,
+        which moves no money, takes any."""
+        partner = self.keys_partner(conn, pmc_id)
+        if partner is None or partner.name == "fake":
+            return partner
+        return partner if bank_id is not None and keys_bank(conn, pmc_id) == bank_id else None
+
+    def why_bank(
+        self, conn: psycopg.Connection[Any], pmc_id: UUID, bank_id: UUID | None
+    ) -> BankWhy | None:
+        """Why the bank account's payments take none online, or None when they do."""
+        if self.for_bank(conn, pmc_id, bank_id) is not None:
+            return None
+        return "off" if self.keys_partner(conn, pmc_id) is None else "no stripe account"
 
     def name_for(self, conn: psycopg.Connection[Any], pmc_id: UUID) -> str | None:
         partner = self.for_pmc(conn, pmc_id)

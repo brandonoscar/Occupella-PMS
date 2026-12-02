@@ -22,6 +22,11 @@
 # The database comes from libpq's own variables (PGHOST, PGUSER, PGDATABASE and the password from
 # PGPASSWORD or a password file), as scripts/backup.sh takes it. A dump is readable by its owner
 # only and holds everything the PMS keeps: copy it off the server, encrypted (docs/backup.md).
+#
+# Each dump's result, made or failed, is recorded where the app reads it (trust_backup_runs, a row
+# per company, over psql as the same login; docs/edge-cases.md H-031): once no good one is newer
+# than 26 hours, the Dashboard shows the company's admins and they are emailed. A database the
+# script can't reach records nothing, and the app sees the good backups stop all the same.
 set -euo pipefail
 
 dir=${PMS_BACKUP_DIR:-/backups}
@@ -51,6 +56,15 @@ prune() {
   rm -f -- "$dir"/pms-*.dump.partial
 }
 
+# A run's result for the app: true or false, and what it says. It never stops the backup.
+record() {
+  if ! printf '%s\n' \
+    "INSERT INTO trust_backup_runs (pmc_id, ok, detail) SELECT pmc_id, :'ok', :'detail' FROM trust_pmcs;" |
+    psql -X -q --no-password -v ON_ERROR_STOP=1 -v ok="$1" -v detail="$2" >/dev/null; then
+    echo "note: this backup's result could not be recorded for the app" >&2
+  fi
+}
+
 # Bash ignores `set -e` in a function called as a condition (until, ||), so each step says so.
 # A dump that failed still frees what it can (docs/edge-cases.md H-028): its .partial, and the
 # dumps past keeping, so a disk the backups filled frees itself for the next try.
@@ -58,9 +72,11 @@ once() {
   local today
   today=$(date -u +%F)
   if ! "$here/backup.sh" dump "$dir/pms-$today.dump"; then
+    record false "the backup of $today failed: its reason is in the backup service's log"
     prune "$today" || true
     return 1
   fi
+  record true "pms-$today.dump, made and read back"
   prune "$today" || return 1
 }
 

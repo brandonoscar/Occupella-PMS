@@ -13,21 +13,23 @@ import { Card } from "../components/Shell";
 import { SidePanel } from "../components/SidePanel";
 import { Wide } from "../components/Wide";
 import { companyDay, money, usDate } from "../money";
+import type { OwnerMoney } from "../payables";
 import type { PaymentMethod } from "../rent";
 import { PAYMENT_METHODS, requestId } from "../rent";
 import type { LeaseDetail } from "../rentals";
 import type { Unapplied } from "../unapplied";
-import { LONG_WAIT_DAYS, UNAPPLIED, cameAs, waited } from "../unapplied";
+import { LONG_WAIT_DAYS, TO_OWNER, UNAPPLIED, cameAs, waited } from "../unapplied";
 import { LeaseFinder } from "./LeaseFinder";
 import type { Recorder } from "./useRecord";
 import { useRecord } from "./useRecord";
 
 type Bank = { id: string; name: string };
-type Panel = { kind: "record" } | { kind: "apply" | "refund"; item: Unapplied } | null;
+type Panel = { kind: "record" } | { kind: "apply" | "refund" | "owner"; item: Unapplied } | null;
 
 // Banking: money that came into an operating trust bank account and can't be matched to a lease
 // yet, held as unapplied cash, oldest first with how long each has waited. Staff record it as it
-// came, apply it to a lease (it pays what the lease owes, as Receive payment does) or refund it.
+// came, apply it to a lease (it pays what the lease owes, as Receive payment does), refund it, or
+// record it as an owner's contribution when it was the owner's money.
 // Month-end isn't approved while any is held.
 export function UnappliedCash({ banks, refresh, changed }: {
   banks: Bank[];
@@ -103,6 +105,7 @@ export function UnappliedCash({ banks, refresh, changed }: {
                     <RowMenu label={`${item.payer} ${money(item.left)}`} actions={[
                       { label: "Apply to a lease", onSelect: () => setPanel({ kind: "apply", item }) },
                       { label: "Refund", onSelect: () => setPanel({ kind: "refund", item }) },
+                      { label: "It's an owner's money", onSelect: () => setPanel({ kind: "owner", item }) },
                     ]} />
                   </td>
                 </tr>
@@ -123,6 +126,12 @@ export function UnappliedCash({ banks, refresh, changed }: {
       {panel?.kind === "apply" && (
         <SidePanel title="Apply to a lease" onClose={() => setPanel(null)}>
           <ApplyForm item={panel.item} record={recordThenClose} />
+          <Notice tone="error">{error}</Notice>
+        </SidePanel>
+      )}
+      {panel?.kind === "owner" && (
+        <SidePanel title="An owner's money" onClose={() => setPanel(null)}>
+          <OwnerForm item={panel.item} record={recordThenClose} />
           <Notice tone="error">{error}</Notice>
         </SidePanel>
       )}
@@ -283,6 +292,72 @@ function RefundForm({ item, record }: { item: Unapplied; record: Recorder }) {
           Refund {money(paying)}
         </Button>
       </div>
+      {prompt}
+    </Form>
+  );
+}
+
+// The owner's money all along (an owner sending money to cover a bill, say): recorded as their
+// contribution to one of their property accounts in the trust bank account it came into. It moves
+// from the unapplied cash into the owner's account; nothing leaves trust.
+function OwnerForm({ item, record }: { item: Unapplied; record: Recorder }) {
+  const [id] = useState(requestId);
+  const [accounts, setAccounts] = useState<OwnerMoney[] | null>(null);
+  const [unread, setUnread] = useState("");
+  const [account, setAccount] = useState("");
+  const [amount, setAmount] = useState("");
+  const [on, setOn] = useState(companyDay());
+  const { ask, prompt } = useConfirm();
+  useEffect(() => {
+    api.get<OwnerMoney[]>("/api/payables/owners").then((found) => {
+      const here = found.filter((a) => a.bank_account_id === item.bank_account_id);
+      setAccounts(here);
+      setAccount(here[0]?.account ?? "");
+    }).catch((failed) => {
+      setUnread(`Owners' accounts couldn't load: ${failed instanceof ApiError ? failed.detail : String(failed)}`);
+    });
+  }, [item.bank_account_id]);
+  const paying = amount || item.left;
+  const chosen = accounts?.find((a) => a.account === account);
+  const into = chosen ? `${chosen.owner}, ${chosen.property}` : "";
+  return (
+    <Form className="flex flex-col gap-3" onSubmit={(event) => {
+      event.preventDefault();
+      ask(`Record ${money(paying)} of unapplied cash from ${item.payer} as ${into}'s contribution?`
+        + ` It moves into their property account in ${item.bank_account}.`, () =>
+        record(`${TO_OWNER}/${item.id}`, {
+          request_id: id,
+          account,
+          amount: amount || null,
+          on,
+        }, (out: { amount: string }) => `Recorded ${money(out.amount)} as ${into}'s contribution.`),
+        "Record contribution");
+    }}>
+      <p className="text-base text-ink">
+        {money(item.left)} from {item.payer} · {cameAs(item)} · received {usDate(item.received_on)}
+      </p>
+      {unread !== "" && <Notice tone="error">{unread}</Notice>}
+      {accounts !== null && accounts.length === 0 && (
+        <p className="text-base text-ink-subtle">No owner's property account is in {item.bank_account}.</p>
+      )}
+      {accounts !== null && accounts.length > 0 && (
+        <>
+          <Select label="Owner's property account" id={`unapplied-owner-${item.id}`} value={account}
+            onChange={(e) => setAccount(e.target.value)}>
+            {accounts.map((a) => <option key={a.account} value={a.account}>{a.owner}, {a.property}</option>)}
+          </Select>
+          <Field label={`Amount (leave empty for all ${money(item.left)})`} id={`unapplied-owner-amount-${item.id}`}
+            inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} />
+          <Field label="Received from the owner on" id={`unapplied-owner-on-${item.id}`} type="date" required
+            max={companyDay()} value={on} onChange={(e) => setOn(e.target.value)} />
+          <div>
+            <Button type="submit"
+              says="Moves it into the owner's property account as their contribution. Draws can then pay it out to them.">
+              Record {money(paying)} as the owner's
+            </Button>
+          </div>
+        </>
+      )}
       {prompt}
     </Form>
   );

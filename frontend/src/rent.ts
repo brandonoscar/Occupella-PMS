@@ -25,7 +25,43 @@ export type Paid = {
   // it bounced now, which the company covers from its own money if staff say (docs/edge-cases.md
   // M-060). Null or absent: nothing would be short.
   short_by?: string | null;
+  // A payment online, on a lease's own page: what is left to refund of it and its refunds
+  // (src/pms/api/refunds.py). Null or absent: it came another way, and isn't refunded here.
+  refund?: Refundable | null;
 };
+// A refund of a payment online: asked of the payments partner, booked once it says succeeded.
+export type RefundStatus = "pending" | "succeeded" | "failed";
+export type RefundLine = { id: string; amount: string; status: RefundStatus; booked: boolean; asked_on: string };
+export type Refundable = { payment_id: string; left: string; refunds: RefundLine[] };
+// What POST /api/payments/refunds answers.
+export type RefundView = { id: string; payment_id: string; amount: string; status: RefundStatus; booked: boolean };
+
+// "Refund of $300.00 asked 11/15/2026: refunded" and the like, for a payment's refunds.
+export function refundLine(refund: RefundLine): string {
+  const how = refund.status === "failed"
+    ? "the payments partner says it failed; nothing moved"
+    : refund.booked
+      ? "refunded"
+      : refund.status === "succeeded"
+        ? "refunded by the partner, waiting on Banking for the books"
+        : "on its way: the books move once the payments partner says it went through";
+  return `Refund of ${money(refund.amount)} asked ${usDate(refund.asked_on)}: ${how}`;
+}
+
+// What staff confirm before a refund is asked of the payments partner: the amount, and where the
+// money comes from.
+export function refundQuestion(amount: string, paid: string, owner: boolean): string {
+  const from = owner
+    ? "It comes back out of the owner's account."
+    : "It comes off the tenant's prepaid rent first, then what the payment paid, so those charges are owed again.";
+  return `Refund ${money(amount)} of the ${money(paid)} payment? The payments partner sends it back the way it was paid. ${from}`;
+}
+
+// What a refund asked did, said once it is recorded.
+export function refundSummary(refund: RefundView): string {
+  if (refund.booked) return `Refunded ${money(refund.amount)}: it is in the books.`;
+  return `Refund of ${money(refund.amount)} asked: the books move once the payments partner says it went through.`;
+}
 // How a payment came; recorded as said, nothing sent (ADR 0006).
 export type PaymentMethod = "check" | "cashier's check" | "money order" | "EFT" | "cash";
 export const PAYMENT_METHODS: { value: PaymentMethod; label: string }[] = [

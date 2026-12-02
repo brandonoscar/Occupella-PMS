@@ -242,6 +242,8 @@ WITH here AS (
     JOIN pgledger_transfers AS tr ON tr.id = p.transfer_id
     WHERE p.pmc_id = %(pmc)s AND p.step = 'paid'
       AND tr.event_at >= %(start)s AND tr.event_at < %(end)s
+      -- A payment whose money came back paid the vendor nothing (migration 20261116000400).
+      AND NOT EXISTS (SELECT 1 FROM trust_payout_returns AS r WHERE r.transfer_id = p.transfer_id)
     GROUP BY b.vendor_id
 ),
 profiles AS (

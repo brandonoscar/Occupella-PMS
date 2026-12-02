@@ -35,8 +35,10 @@ not from the pages themselves and not against a live account: NOT VERIFIED.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -387,6 +389,11 @@ class AccountState:
     # Stripe's event, or None when the PMS asked Stripe itself.
     event_id: str | None
     reported_at: datetime
+    # Whether Stripe's answer showed the bank account it pays out to (NOT VERIFIED that a
+    # platform is shown a Standard account's), and that bank account's last four: None when
+    # Stripe shows the account has none (docs/edge-cases.md P-169).
+    payout_seen: bool = False
+    payout_last4: str | None = None
 
 
 # A dispute's report, read the same through Connect and through a company's own keys
@@ -397,7 +404,7 @@ dispute_fees = payments.dispute_fees
 cents_of = payments.cents_of
 
 
-Item = payments.Event | payments.Saved | Dispute | AccountState
+Item = payments.Event | payments.Saved | Dispute | payments.Refund | AccountState
 
 
 @dataclass(frozen=True)
@@ -421,9 +428,28 @@ CONNECT_EVENTS = tuple(
             "account.updated",
             "charge.dispute.closed",
             "charge.dispute.funds_reinstated",
+            *payments.REFUND_EVENTS,
         }
     )
 )
+
+
+def payout_bank(external: Any) -> tuple[bool, str | None]:
+    """Whether a list of an account's external accounts (Stripe's `external_accounts`) is there,
+    and the last four of the bank account it pays out to in dollars: the default for USD, else
+    its first bank account; None when it lists no bank account."""
+    if not isinstance(external, Mapping) or not isinstance(external.get("data"), list):
+        return False, None
+    banks = [
+        found
+        for found in external["data"]
+        if isinstance(found, Mapping)
+        and found.get("object") == "bank_account"
+        and str(found.get("currency") or "usd").lower() == "usd"
+        and re.fullmatch(r"[0-9]{4}", str(found.get("last4") or ""))
+    ]
+    chosen = next((b for b in banks if b.get("default_for_currency")), banks[0] if banks else None)
+    return True, None if chosen is None else str(chosen["last4"])
 
 
 def account_state(subject: Mapping[str, Any], event_id: str | None, at: datetime) -> AccountState:
@@ -443,6 +469,7 @@ def account_state(subject: Mapping[str, Any], event_id: str | None, at: datetime
         tuple(due),
         event_id,
         at,
+        *payout_bank(subject.get("external_accounts")),
     )
 
 
@@ -532,6 +559,11 @@ class StripeConnected(payments.StripePartner):
     platform's Connect webhook, never one of the company's own."""
 
     name = "stripe_connect"
+    # A refund of a direct charge comes out of the company's Stripe balance; Occupella keeps its
+    # application fee, as Stripe keeps its own fee: nothing comes back that the books would need
+    # to count, and what a refunded payment cost the company is the same either way (the
+    # founder's call to change; docs/adr/0014-stripe-connect.md).
+    refund_extra = (("refund_application_fee", "false"),)
 
     def __init__(
         self, secret_key: str, webhook_secret: str, account: str, conn: Any = None
@@ -677,6 +709,8 @@ class StripeConnected(payments.StripePartner):
             return [] if saved is None else [saved]
         if kind.startswith("charge.dispute."):
             return self.dispute(report)
+        if kind in payments.REFUND_EVENTS:
+            return list(self.refund_reports(kind, subject, report.event_id, report.happened_at))
         paid_kind = payments.STRIPE_KINDS.get(kind)
         if paid_kind is None:
             return []
@@ -770,11 +804,28 @@ class StripePlatform:
             raise payments.PartnerFailed(f"Stripe's link came without {failed}") from None
 
     def state(self, account: str) -> AccountState:
+        """What Stripe says of the account now, with the bank account it pays out to: from the
+        account itself, else from its list of external accounts; where Stripe shows neither to
+        the platform (NOT VERIFIED for a Standard account), the state says it wasn't seen."""
         found = stripe_call(self._key, "GET", f"/accounts/{account}", [])
         try:
-            return account_state(found, None, datetime.now(UTC))
+            state = account_state(found, None, datetime.now(UTC))
         except (KeyError, TypeError) as failed:
             raise payments.PartnerFailed(f"Stripe's account came without {failed}") from None
+        if state.payout_seen:
+            return state
+        try:
+            listed = stripe_call(
+                self._key,
+                "GET",
+                f"/accounts/{account}/external_accounts",
+                [("object", "bank_account"), ("limit", "10")],
+            )
+        except payments.PartnerFailed as failed:
+            log.info("Stripe didn't show the platform a payout bank: %s", failed)
+            return state
+        seen, last4 = payout_bank(listed)
+        return dataclasses.replace(state, payout_seen=seen, payout_last4=last4)
 
     def bound(self, account: str, conn: Any = None) -> StripeConnected:
         return StripeConnected(self._key, self._webhook_secret, account, conn)
@@ -870,6 +921,14 @@ class FakeConnected:
     def event(self, body: bytes, headers: Mapping[str, str]) -> payments.Event | None:
         raise payments.NotTheirs("the fake platform reports through its own pages")
 
+    def refund(
+        self, payment_id: UUID, ref: str, amount: Decimal, refund_id: UUID, idempotency_key: str
+    ) -> payments.Refund:
+        return payments.fake_refund(payment_id, amount, refund_id)
+
+    def refund_status(self, payment_id: UUID, ref: str, now: datetime) -> payments.Refund | None:
+        return None  # the fake platform's refunds succeed at once
+
 
 class FakePlatform:
     """Development and CI's platform: onboarding is the PMS's own page (/pay/fake-connect#<acct>),
@@ -882,7 +941,7 @@ class FakePlatform:
         return f"fake_acct_{uuid4().hex[:16]}"
 
     def onboarding_link(self, account: str, refresh_url: str, return_url: str) -> str:
-        base = return_url.split("/settings/", 1)[0]
+        base = return_url.split("/bank-accounts/", 1)[0]
         return f"{base}/pay/fake-connect#{account}"
 
     def state(self, account: str) -> AccountState:
@@ -933,49 +992,90 @@ def platform_named(name: str, environ: Mapping[str, str]) -> Platform | None:
 # --- which partner takes a company's payments -------------------------------------------------
 
 LATEST_ACCOUNT = (
-    "SELECT account_id, partner, livemode FROM trust_connected_accounts"
-    " WHERE pmc_id = %s ORDER BY created_at DESC, id DESC LIMIT 1"
+    "SELECT account_id, partner, livemode, bank_account_id FROM trust_connected_accounts"
+    " WHERE pmc_id = %s AND bank_account_id = %s ORDER BY created_at DESC, id DESC LIMIT 1"
 )
 LATEST_STATE = (
     "SELECT charges_enabled, payouts_enabled, details_submitted, requirements_due, reported_at"
     " FROM trust_connected_account_states WHERE pmc_id = %s AND account_id = %s"
     " ORDER BY reported_at DESC, created_at DESC, id DESC LIMIT 1"
 )
+PAYOUT = (
+    "SELECT p.last4, p.source, trust_bank_last_four(%s),"
+    " trust_connected_payout_ok(%s, %s, %s)"
+    " FROM (SELECT 1) AS one LEFT JOIN trust_connected_payout_last4(%s, %s) AS p ON true"
+)
 
 
 @dataclass(frozen=True)
 class Connection:
-    """A company's connected account as the books know it."""
+    """A trust bank account's connected Stripe account as the books know it."""
 
     account: str
     partner: str
     livemode: bool
+    bank_account_id: UUID | None = None
     charges_enabled: bool = False
     payouts_enabled: bool = False
     details_submitted: bool = False
     requirements_due: tuple[str, ...] = field(default_factory=tuple)
     reported_at: datetime | None = None
+    # The last four of the bank Stripe pays out to, and who said it ("stripe", or "typed" by an
+    # admin from Stripe's dashboard); None while unknown (docs/edge-cases.md P-169).
+    payout_last4: str | None = None
+    payout_source: str | None = None
+    # The trust bank account's own last four, as the company recorded it.
+    bank_last4: str | None = None
+    # Whether Stripe pays out to the trust bank account: both known, and alike.
+    payout_ok: bool = False
 
 
-def connection_of(conn: psycopg.Connection[Any], pmc_id: UUID) -> Connection | None:
-    """The company's connected account, with what Stripe last said of it; None when it has none
-    (never connected, or disconnected)."""
-    row = conn.execute(LATEST_ACCOUNT, (pmc_id,)).fetchone()
+def first_bank(conn: psycopg.Connection[Any], pmc_id: UUID) -> UUID | None:
+    banks = payments.operating_banks(conn, pmc_id)
+    return banks[0] if banks else None
+
+
+def connection_of(
+    conn: psycopg.Connection[Any], pmc_id: UUID, bank_id: UUID | None = None
+) -> Connection | None:
+    """A trust bank account's connected account (the company's oldest operating account's when
+    none is named), with what Stripe last said of it and where it pays out; None when it has
+    none (never connected, or disconnected)."""
+    bank = bank_id if bank_id is not None else first_bank(conn, pmc_id)
+    row = conn.execute(LATEST_ACCOUNT, (pmc_id, bank)).fetchone()
     if row is None or row[0] is None:
         return None
+    payout = conn.execute(PAYOUT, (bank, pmc_id, row[0], bank, pmc_id, row[0])).fetchone()
+    assert payout is not None
+    found = Connection(
+        row[0],
+        row[1],
+        row[2],
+        row[3],
+        payout_last4=payout[0],
+        payout_source=payout[1],
+        bank_last4=payout[2],
+        payout_ok=bool(payout[3]),
+    )
     state = conn.execute(LATEST_STATE, (pmc_id, row[0])).fetchone()
     if state is None:
-        return Connection(row[0], row[1], row[2])
-    return Connection(
-        row[0], row[1], row[2], state[0], state[1], state[2], tuple(state[3]), state[4]
+        return found
+    return dataclasses.replace(
+        found,
+        charges_enabled=state[0],
+        payouts_enabled=state[1],
+        details_submitted=state[2],
+        requirements_due=tuple(state[3]),
+        reported_at=state[4],
     )
 
 
 class ConnectResolver(payments.Resolver):
-    """payments.Resolver, with the platform: a company whose connected account (through this
-    platform, in its mode) takes charges pays through it; any other company as before, through
-    its own keys or the server's partner (a company still onboarding keeps those until Stripe
-    says its account takes charges)."""
+    """payments.Resolver, with the platform: the payments of a trust bank account whose connected
+    account (through this platform, in its mode) takes charges go through it, and only while
+    Stripe pays out to that bank account; any other bank account's as before, through the
+    company's own keys or the server's partner where they pay out to it (a bank account still
+    onboarding keeps those until Stripe says its account takes charges)."""
 
     def __init__(
         self,
@@ -987,11 +1087,13 @@ class ConnectResolver(payments.Resolver):
         super().__init__(server, environ, live)
         self.platform = platform
 
-    def connected(self, conn: psycopg.Connection[Any], pmc_id: UUID) -> Connection | None:
-        """The company's connected account that may take its payments now: through this
-        platform, in its mode (a test account never takes money on a live platform, P-048), and
-        taking charges."""
-        found = connection_of(conn, pmc_id)
+    def connected(
+        self, conn: psycopg.Connection[Any], pmc_id: UUID, bank_id: UUID | None = None
+    ) -> Connection | None:
+        """A trust bank account's connected account that takes charges through this platform,
+        in its mode (a test account never takes money on a live platform, P-048), whether or not
+        Stripe pays out to the bank account (`for_bank` asks that)."""
+        found = connection_of(conn, pmc_id, bank_id)
         if (
             found is None
             or found.partner != self.platform.name
@@ -1001,11 +1103,40 @@ class ConnectResolver(payments.Resolver):
             return None
         return found
 
+    def for_bank(
+        self, conn: psycopg.Connection[Any], pmc_id: UUID, bank_id: UUID | None
+    ) -> payments.Partner | None:
+        if bank_id is None:
+            return super().for_bank(conn, pmc_id, None)
+        found = self.connected(conn, pmc_id, bank_id)
+        if found is None:
+            return super().for_bank(conn, pmc_id, bank_id)
+        if not found.payout_ok:
+            return None  # Stripe pays out elsewhere, or nobody knows where: nothing goes through
+        partner: payments.Partner = self.platform.bound(found.account, conn)
+        return partner
+
+    def why_bank(
+        self, conn: psycopg.Connection[Any], pmc_id: UUID, bank_id: UUID | None
+    ) -> payments.BankWhy | None:
+        if bank_id is not None:
+            found = self.connected(conn, pmc_id, bank_id)
+            if found is not None and not found.payout_ok:
+                return "payout bank doesn't match"
+        if self.for_bank(conn, pmc_id, bank_id) is not None:
+            return None
+        if self.for_pmc(conn, pmc_id) is None:
+            return "off"
+        return "no stripe account"
+
     def for_pmc(self, conn: psycopg.Connection[Any], pmc_id: UUID) -> payments.Partner | None:
-        found = self.connected(conn, pmc_id)
-        if found is not None:
-            partner: payments.Partner = self.platform.bound(found.account, conn)
-            return partner
+        """The company's first operating account's partner that takes payments, else its keys or
+        the server's: whether, and through what, it takes any payment online."""
+        for bank in payments.operating_banks(conn, pmc_id):
+            found = self.connected(conn, pmc_id, bank)
+            if found is not None and found.payout_ok:
+                partner: payments.Partner = self.platform.bound(found.account, conn)
+                return partner
         return super().for_pmc(conn, pmc_id)
 
 

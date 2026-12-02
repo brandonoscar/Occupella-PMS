@@ -64,8 +64,41 @@ def partner_of(
     request: Request, conn: psycopg.Connection[Any], pmc_id: UUID
 ) -> payments.Partner | None:
     """The partner a company's payments go through: its own Stripe account once an admin entered
-    its keys (src/pms/api/payment_keys.py), else the server's."""
+    its keys (src/pms/api/payment_keys.py), else the server's, or a Stripe account connected for
+    one of its trust bank accounts: whether it takes any payment online. Each payment goes
+    through its own trust bank account's (`partner_for_bank`)."""
     return resolver_of(request).for_pmc(conn, pmc_id)
+
+
+def partner_for_bank(
+    request: Request, conn: psycopg.Connection[Any], pmc_id: UUID, bank_id: UUID | None
+) -> payments.Partner | None:
+    """The partner taking the payments whose money goes to a trust bank account: the Stripe
+    account connected for it, or the keys that pay out to it (docs/edge-cases.md P-034)."""
+    return resolver_of(request).for_bank(conn, pmc_id, bank_id)
+
+
+def lease_bank(
+    conn: psycopg.Connection[Any], pmc_id: UUID, lease_id: UUID, day: date
+) -> UUID | None:
+    """The trust bank account a lease's payment goes into on a day: the one holding its
+    property's owners' money; None where staff choose whose it is (several owner accounts, no
+    shares: docs/edge-cases.md P-040, P-162)."""
+    try:
+        owners = rent.owners_of(
+            conn, pmc_id, rent.lease_of(conn, pmc_id, lease_id).property_id, day, None
+        )
+    except HTTPException:
+        return None
+    return UUID(str(owners.bank))
+
+
+def partner_for_lease(
+    request: Request, conn: psycopg.Connection[Any], pmc_id: UUID, lease_id: UUID
+) -> payments.Partner | None:
+    """The partner a tenant's payment of the lease starts through today."""
+    bank = lease_bank(conn, pmc_id, lease_id, rent.today(conn, pmc_id))
+    return partner_for_bank(request, conn, pmc_id, bank)
 
 
 def server_partner(request: Request) -> payments.Partner | None:
@@ -221,12 +254,19 @@ class OnlinePayment(BaseModel):
 
 
 # Why a tenant or owner can't pay online now: the company (or its server) takes no payment
-# online, or the lease is on a payment hold. The portal says it in its own words.
-WhyNot = Literal["off", "paused"]
+# online, the lease is on a payment hold, no Stripe account takes the payments of the trust bank
+# account its money goes to, or Stripe pays out to another bank account than that one (P-034,
+# P-169). The portal says it in its own words; to the payer all but "paused" read as off.
+WhyNot = Literal["off", "paused", "no stripe account", "payout bank doesn't match"]
 OFF = "Online payments aren't available."
 PARTNER_DOWN = "We couldn't reach our payments partner. Try again in a few minutes."
 PAUSED = "Online payments are paused for this lease. Contact your property manager."
-SAID: dict[str, str] = {"off": OFF, "paused": PAUSED}
+SAID: dict[str, str] = {
+    "off": OFF,
+    "paused": PAUSED,
+    "no stripe account": OFF,
+    "payout bank doesn't match": OFF,
+}
 
 
 class PayView(BaseModel):
@@ -263,15 +303,25 @@ def why_not(
     lease_id: UUID,
     chosen: PaymentSettings,
 ) -> WhyNot | None:
-    """Why this lease takes no payment online now, or None when it does."""
-    if partner_of(request, conn, pmc_id) is None or not chosen.online:
+    """Why this lease takes no payment online now, or None when it does: off, paused, or the
+    trust bank account its money goes to taking none (no Stripe account for it, or Stripe paying
+    out elsewhere)."""
+    if not chosen.online:
         return "off"
     day = rent.today(conn, pmc_id)
+    bank = lease_bank(conn, pmc_id, lease_id, day)
+    word = (
+        resolver_of(request).why_bank(conn, pmc_id, bank)
+        if bank is not None
+        else "off"
+        if partner_of(request, conn, pmc_id) is None
+        else None
+    )
+    if word == "off":
+        return "off"  # nothing takes payments online at all: before a hold
     if conn.execute(rent.IN_FORCE, {"pmc": pmc_id, "lease": lease_id, "day": day}).fetchone():
         return "paused"
-    if not placed(conn, pmc_id, lease_id, day):
-        return "off"
-    return None
+    return "off" if bank is None else word
 
 
 def placed(conn: psycopg.Connection[Any], pmc_id: UUID, lease_id: UUID, day: date) -> bool:
@@ -341,7 +391,7 @@ def checkout(session: Tenant, conn: Conn, request: Request, lease_id: UUID, body
     payer = tenant.still_on(conn, session, lease_id)
     chosen, _ = settings_of(conn, session.pmc_id)
     reason = why_not(conn, request, session.pmc_id, lease_id, chosen)
-    partner = partner_of(request, conn, session.pmc_id)
+    partner = partner_for_lease(request, conn, session.pmc_id, lease_id)
     if reason is not None or partner is None:
         raise HTTPException(409, SAID[reason] if reason else OFF)
     fee = fee_for(chosen, body.amount)
@@ -488,6 +538,10 @@ REFUSED = (
     psycopg.errors.InvalidParameterValue,
     psycopg.errors.RaiseException,
     HTTPException,
+    # A refund or a part return of more than the books still hold of the payment (its prepaid
+    # rent given back at move-out since): the partner's report is kept, and it waits, saying so
+    # (docs/edge-cases.md P-181).
+    rent.CannotTakeBack,
 )
 
 
@@ -593,20 +647,97 @@ def from_company(
     )
 
 
+def returned_part(conn: psycopg.Connection[Any], events: str, payment_id: UUID) -> Decimal | None:
+    """What came back of a payment when it was part of it (a dispute for part of it, P-167);
+    None when all of it did, or nothing."""
+    found = conn.execute(
+        f"SELECT returned_amount FROM {events} WHERE payment_id = %s AND kind = 'returned'",  # noqa: S608
+        (payment_id,),
+    ).fetchone()
+    return None if found is None or found[0] is None else Decimal(found[0])
+
+
+def whole_bounce(conn: psycopg.Connection[Any], row: Row) -> bool:
+    """Whether the payment's return is a bounce of all of it: all of it came back, and nothing of
+    it was given back before (a refund)."""
+    return returned_part(
+        conn, "trust_online_payment_events", row.id
+    ) is None and not rent.given_back(conn, row.pmc_id, payment_key(row.id))
+
+
+def return_part(
+    conn: psycopg.Connection[Any], row: Row, day: date, cover: UUID | None = None
+) -> None:
+    """A return of part of a payment, or of all that is left of it after a refund: only that
+    much comes off the lease (rent.take_back, the prepaid rent it held first), with the
+    property's NSF fee; the rest stays in the books. `cover` has the company cover what an
+    owner's account is short of it (M-060)."""
+    rent.take_back(
+        conn,
+        row.pmc_id,
+        payment_key(row.id),
+        part_back(conn, row),
+        open_day(conn, row, day),
+        bounce_key(row.id),
+        "bounced payment",
+        "Returned payment",
+        cover=None if cover is None else rent.cover_key(cover),
+    )
+    conn.execute("SELECT trust_charge_nsf_fee(%s, %s)", (row.pmc_id, bounce_key(row.id)))
+
+
+def part_back(conn: psycopg.Connection[Any], row: Row) -> Decimal:
+    """What of the payment itself a return gives back: the part that came back, or all of it,
+    never more than the books still hold of it after a refund."""
+    part = returned_part(conn, "trust_online_payment_events", row.id)
+    wanted = row.amount if part is None else min(part, row.amount)
+    return min(wanted, row.amount - rent.given_back(conn, row.pmc_id, payment_key(row.id)))
+
+
+def returned_fee(conn: psycopg.Connection[Any], row: Row) -> Decimal:
+    """What of the tenant's processing fee came back with a return: all of it, or of a part
+    returned what the part is beyond the payment itself."""
+    part = returned_part(conn, "trust_online_payment_events", row.id)
+    return row.tenant_fee if part is None else min(max(part - row.amount, ZERO), row.tenant_fee)
+
+
 def record_return(conn: psycopg.Connection[Any], row: Row, day: date) -> bool:
-    """A paid payment that came back, undone as a bounce (with the property's NSF fee). False
-    while the books refuse it: an owner's account short of what came back."""
+    """A paid payment that came back, undone as a bounce (with the property's NSF fee), or only
+    its part that came back. False while the books refuse it: an owner's account short of what
+    came back."""
     if posted(conn, row.pmc_id, bounce_key(row.id)):
         return True
     if not posted(conn, row.pmc_id, payment_key(row.id)):
         return False
 
     def step() -> None:
+        if not whole_bounce(conn, row):
+            return_part(conn, row, day)
+            return
         first = conn.execute(POSTED, (row.pmc_id, payment_key(row.id))).fetchone()
         assert first is not None
         rent.bounce(conn, row.pmc_id, first[0], open_day(conn, row, day))
 
     return attempt(conn, step)
+
+
+def cannot_return(conn: psycopg.Connection[Any], row: Row) -> rent.CannotTakeBack | None:
+    """Why a paid payment's return that waits can't come out of the books at all now: of a part
+    that came back (or what is left after a refund), the books hold less of the payment than it
+    gives back, its prepaid rent given back at move-out since (docs/edge-cases.md P-181). Nothing
+    covers that. None when it can, or no such return waits (a whole bounce plans none)."""
+    if (
+        "returned" not in events_of(conn, row.id)
+        or not posted(conn, row.pmc_id, payment_key(row.id))
+        or posted(conn, row.pmc_id, bounce_key(row.id))
+        or whole_bounce(conn, row)
+    ):
+        return None
+    try:
+        rent.plan_take_back(conn, row.pmc_id, payment_key(row.id), part_back(conn, row))
+    except rent.CannotTakeBack as cannot:
+        return cannot
+    return None
 
 
 def owner_short(conn: psycopg.Connection[Any], row: Row) -> str | None:
@@ -615,7 +746,15 @@ def owner_short(conn: psycopg.Connection[Any], row: Row) -> str | None:
     first = conn.execute(POSTED, (row.pmc_id, payment_key(row.id))).fetchone()
     if first is None:
         return None
-    short = rent.shortfall(conn, row.pmc_id, first[0])
+    if whole_bounce(conn, row):
+        short = rent.shortfall(conn, row.pmc_id, first[0])
+    else:
+        # A part that came back (P-167), or what is left after a refund: what its plan takes.
+        try:
+            plan = rent.plan_take_back(conn, row.pmc_id, payment_key(row.id), part_back(conn, row))
+        except rent.CannotTakeBack:
+            return None
+        short = rent.owners_short(conn, plan.takes())
     return rent.cents(short) if short > 0 else None
 
 
@@ -625,9 +764,8 @@ def cover_return(
     """Staff have the company cover an owner's shortfall for a return that waits (Cover the
     shortfall): the company's money in for exactly what is short, then the bounce, as rent.bounce
     records one with a cover; a refusal of either is a 409 in words, recording nothing. The same
-    request id again, once the bounce is in, records nothing new."""
-    if "returned" not in events:
-        raise HTTPException(409, "the payments partner hasn't said this payment came back")
+    request id again, once the bounce is in, records nothing new. Only of a payment the partner
+    said came back: the caller (record) asks."""
     first = conn.execute(POSTED, (row.pmc_id, payment_key(row.id))).fetchone()
     assert first is not None  # the caller recorded the payment first
     if posted(conn, row.pmc_id, bounce_key(row.id)):
@@ -637,7 +775,10 @@ def cover_return(
     day = open_day(conn, row, day_of(conn, row.pmc_id, events["returned"][0]))
     try:
         with conn.transaction():
-            rent.bounce(conn, row.pmc_id, first[0], day, cover=request_id)
+            if whole_bounce(conn, row):
+                rent.bounce(conn, row.pmc_id, first[0], day, cover=request_id)
+            else:
+                return_part(conn, row, day, cover=request_id)
     except psycopg.errors.CheckViolation as refused:
         raise HTTPException(409, refusal(refused)) from None
 
@@ -666,13 +807,16 @@ def settle(conn: psycopg.Connection[Any], row: Row, on: date | None = None) -> N
                 conn,
                 row,
                 tenant_fee_back_key(row.id),
-                row.tenant_fee,
+                returned_fee(conn, row),
                 on or returned_on,
                 "Processing fee that came back",
             )
     from pms.api import disputes  # a card dispute through Connect, after its return (ADR 0014)
 
     disputes.settle_tenant(conn, row, on)
+    from pms.api import refunds  # a refund staff asked for, or one made at the partner
+
+    refunds.settle_tenant(conn, row, on)
 
 
 # A return reported before its payment's paid report: refused for now (409), so the partner sends
@@ -727,9 +871,17 @@ def apply(conn: psycopg.Connection[Any], event: payments.Event, partner: str) ->
         with conn.transaction():
             conn.execute(
                 "INSERT INTO trust_online_payment_events (pmc_id, payment_id, kind, partner_event,"
-                " partner_fee, happened_at) VALUES (%s, %s, %s, %s, %s, %s)"
+                " partner_fee, happened_at, returned_amount) VALUES (%s, %s, %s, %s, %s, %s, %s)"
                 " ON CONFLICT (payment_id, kind) DO NOTHING",
-                (row.pmc_id, row.id, event.kind, event.event_id, event.fee, event.happened_at),
+                (
+                    row.pmc_id,
+                    row.id,
+                    event.kind,
+                    event.event_id,
+                    event.fee,
+                    event.happened_at,
+                    event.amount if event.kind == "returned" else None,
+                ),
             )
     except psycopg.errors.CheckViolation:
         refuse_too_soon(conn, "trust_online_payment_events", row.id, event.kind)
@@ -773,7 +925,7 @@ async def raw_body(request: Request) -> bytes:
     return await request.body()
 
 
-Item = payments.Event | payments.Saved | payments.Dispute
+Item = payments.Event | payments.Saved | payments.Dispute | payments.Refund
 
 
 def items_of(partner: payments.Partner, body: bytes, headers: Any) -> list[Item]:
@@ -900,13 +1052,15 @@ def receive_all(
 ) -> Received:
     """Records each thing a partner's report says, in order: a dispute's report after the return
     it opens on (src/pms/api/disputes.py), and with `pmc_id` only about that company's own."""
-    from pms.api import disputes  # it reads this module
+    from pms.api import disputes, refunds  # they read this module
 
     recorded = False
     for item in items:
         if isinstance(item, payments.Dispute):
             if pmc_id is None or company_of(conn, item) == pmc_id:
                 recorded = disputes.record(conn, item, partner.name) or recorded
+        elif isinstance(item, payments.Refund):
+            recorded = refunds.record(conn, item, partner.name, pmc_id) or recorded
         else:
             recorded = receive(conn, partner, item, pmc_id).recorded or recorded
     return Received(recorded=recorded)
@@ -1080,9 +1234,21 @@ class Waiting(BaseModel):
     # NO_WORD_DAYS (P-013): staff look it up there; its report, when it comes, brings it in.
     # Through Connect (src/pms/api/disputes.py): a card dispute's fee the company's fee account
     # can't cover yet, or a dispute won whose payment the books refuse for now.
+    # A refund that succeeded (src/pms/api/refunds.py): not in the books yet (an owner short),
+    # or the tenant's fee of it the company's fee account can't give back yet.
     what: Literal[
-        "payment", "return", "partner fee", "fee refund", "no word", "dispute fee", "dispute won"
+        "payment",
+        "return",
+        "partner fee",
+        "fee refund",
+        "no word",
+        "dispute fee",
+        "dispute won",
+        "refund",
+        "refund fee",
     ]
+    # The refund waiting, for what "refund" and "refund fee".
+    refund_id: UUID | None = None
     # The day a payment with no word was started (the company's day).
     started_on: date | None = None
     # What the company covers for it, if anything.
@@ -1097,6 +1263,10 @@ class Waiting(BaseModel):
     # A return its owners' accounts can't take: what they are short together, which the company
     # may cover from its own money, the owner owing it back (docs/edge-cases.md M-060).
     owner_short: str | None = None
+    # A return or a refund ("return", "refund") of more than the books still hold of the payment,
+    # its prepaid rent given back at move-out since: what they hold of it. Nothing covers that,
+    # and it isn't booked (docs/edge-cases.md P-181).
+    books_hold: str | None = None
 
 
 def waiting(conn: psycopg.Connection[Any], pmc_id: UUID) -> list[Waiting]:
@@ -1128,7 +1298,7 @@ def waiting(conn: psycopg.Connection[Any], pmc_id: UUID) -> list[Waiting]:
                 and posted(conn, pmc_id, tenant_fee_key(row.id))
                 and not posted(conn, pmc_id, tenant_fee_back_key(row.id))
             ):
-                items.append(("fee refund", row.tenant_fee))
+                items.append(("fee refund", returned_fee(conn, row)))
         if not items:
             continue
         paid_on = day_of(conn, pmc_id, paid_at)
@@ -1138,7 +1308,9 @@ def waiting(conn: psycopg.Connection[Any], pmc_id: UUID) -> list[Waiting]:
         bank = bank_of(conn, row, paid_on, choices[0].account_id if choices else None)
         holds = rent.cents(held(conn, company_account(conn, pmc_id, bank)))
         memo = rent.lease_memo(conn, row.lease_id)
-        short = owner_short(conn, row) if any(what == "return" for what, _ in items) else None
+        returning = any(what == "return" for what, _ in items)
+        short = owner_short(conn, row) if returning else None
+        cannot = cannot_return(conn, row) if returning else None
         found += [
             Waiting(
                 payment_id=row.id,
@@ -1151,6 +1323,7 @@ def waiting(conn: psycopg.Connection[Any], pmc_id: UUID) -> list[Waiting]:
                 company_holds=holds,
                 choose_account=choices,
                 owner_short=short if what == "return" else None,
+                books_hold=rent.cents(cannot.left) if cannot and what == "return" else None,
             )
             for what, owes in items
         ]
@@ -1161,6 +1334,9 @@ def waiting(conn: psycopg.Connection[Any], pmc_id: UUID) -> list[Waiting]:
     from pms.api import disputes  # card disputes through Connect (ADR 0014)
 
     found += disputes.waiting(conn, pmc_id)
+    from pms.api import refunds  # refunds of payments online (migration 20261116000100)
+
+    found += refunds.waiting(conn, pmc_id)
     for bank in {item.bank_account_id for item in found}:
         here = [item for item in found if item.bank_account_id == bank]
         owed = sum((Decimal(i.company_owes) for i in here if i.company_owes is not None), ZERO)
@@ -1235,7 +1411,8 @@ class Record(BaseModel):
 @router.post("/{payment_id}/record", status_code=204)
 def record(session: Staff, conn: Conn, payment_id: UUID, body: Record) -> None:
     """Staff record what waits for a payment, once the books take it: the payment (past a hold if
-    they accept it), its return, its partner's fee."""
+    they accept it), its return, its partner's fee. A return or a refund of more than the books
+    still hold of the payment is a 409 in words, recording nothing (P-181)."""
     from pms.api import owner_payments  # it reads this module's helpers; owners pay in online too
 
     row = row_of(conn, payment_id)
@@ -1259,9 +1436,19 @@ def record(session: Staff, conn: Conn, payment_id: UUID, body: Record) -> None:
                 record_payment(conn, row, day, past_hold_by, body.account)
         except psycopg.Error as error:
             raise HTTPException(409, refusal(error)) from None
+    from pms.api import refunds  # a refund that waits for an owner's money
+
+    # A return or a refund of more than the books still hold of the payment: nothing can take it
+    # now, so staff are told why, and nothing is recorded (docs/edge-cases.md P-181).
+    cannot = cannot_return(conn, row) or refunds.cannot_refund(conn, row)
+    if cannot is not None:
+        raise HTTPException(409, cannot.words)
     if body.cover_shortfall:
         assert body.request_id is not None  # the model checks it
-        cover_return(conn, row, events, body.request_id)
+        if "returned" in events:
+            cover_return(conn, row, events, body.request_id)
+        else:
+            refunds.cover(conn, row, body.request_id)
     settle(conn, row, on=rent.today(conn, session.pmc_id))
 
 

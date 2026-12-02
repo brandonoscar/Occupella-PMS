@@ -381,7 +381,9 @@ def owner_draw(
     conn: psycopg.Connection[Any], transfer_id: str, change: Decimal, on: date
 ) -> Source | None:
     found = conn.execute(
-        "SELECT d.amount, m.method, m.check_number, t.owner_id"
+        # The number its check carries today (a voided check's reissue, migration
+        # 20261116000400).
+        "SELECT d.amount, m.method, trust_payout_check_number(d.transfer_id), t.owner_id"
         " FROM trust_owner_draws AS d"
         " JOIN trust_ledger_accounts AS t ON t.ledger_account_id = d.ledger_account_id"
         " LEFT JOIN trust_payout_methods AS m ON m.transfer_id = d.transfer_id"
@@ -488,9 +490,16 @@ SELECT step, id FROM entries ORDER BY on_date, step, at, id
 STEP: dict[int, LedgerKind] = {1: "charge", 2: "payment", 3: "returned"}
 # A ledger row's item for a payment and a returned payment; any other item is a charge.
 ITEM = {"payment": "payment", "bounced payment": "returned"}
-# Lines that open nothing: the lease's, its balance's, and memo lines that change no balance (a
-# deposit the owner holds, outside trust, migration 20261106000241).
-NO_SOURCE = ("lease", "balance", "owner-held deposit", "owner-held deposit settled")
+# Lines that open nothing: the lease's, its balance's, memo lines that change no balance (a
+# deposit the owner holds, outside trust, migration 20261106000241), and a fee the company gave
+# back as prepaid rent (migration 20261116000220).
+NO_SOURCE = (
+    "lease",
+    "balance",
+    "owner-held deposit",
+    "owner-held deposit settled",
+    "fee given back",
+)
 
 
 def ledger_rows(
@@ -607,11 +616,32 @@ def payment_lines(conn: psycopg.Connection[Any], transfers: list[str]) -> dict[s
 CHARGE = {"rent": "Rent", "fee": "Fee", "credit": "Credit"}
 
 
+# The day a line of a tenant's ledger is dated: a charge's due day, a payment's or a return's
+# day (UTC, as the ledger reads them).
+LINE_DAY = """
+SELECT c.due_on FROM trust_charges AS c
+WHERE %(kind)s = 'charge' AND c.id::text = %(id)s AND c.lease_id = %(lease)s
+UNION ALL
+SELECT (t.event_at AT TIME ZONE 'UTC')::date FROM pgledger_transfers AS t
+WHERE %(kind)s <> 'charge' AND t.id = %(id)s
+"""
+
+
 def tenant_source(
-    conn: psycopg.Connection[Any], pmc_id: UUID, lease_id: UUID, kind: LedgerKind, source_id: str
+    conn: psycopg.Connection[Any],
+    pmc_id: UUID,
+    lease_id: UUID,
+    kind: LedgerKind,
+    source_id: str,
+    upto: date = date.max,
 ) -> Source:
     """A charge, payment or return of the lease (the caller has checked the lease is the
-    tenant's); any other reads as not found."""
+    tenant's) dated by `upto` (a tenant who left the lease, their day: U-100); any other reads as
+    not found."""
+    if upto != date.max:
+        day = conn.execute(LINE_DAY, {"kind": kind, "id": source_id, "lease": lease_id}).fetchone()
+        if day is None or day[0] > upto:
+            raise HTTPException(404, NOT_YOURS_TENANT)
     if kind == "charge":
         return charge_source(conn, pmc_id, lease_id, source_id)
     if kind == "payment":

@@ -30,7 +30,7 @@ function server(answers: Record<string, unknown> = {}, refuse: Record<string, st
       const read = path in answers ? answers[path]
         : path.startsWith("/api/payables/owners") ? OWNERS
         : path === "/api/payouts/draw-runs/waiting" ? null
-        : path.startsWith("/api/payouts/runs") ? []
+        : path.startsWith("/api/payouts/runs") || path.startsWith("/api/payouts/sent") ? []
         : { groups: [], properties: [] };
       return new Response(JSON.stringify(read), { status: 200 });
     }
@@ -114,6 +114,41 @@ describe("PayOwnersPage", () => {
     // The owners' files are listed below, read again after paying.
     await vi.waitFor(() =>
       expect(fetch.mock.calls.filter(([path]) => path === "/api/payouts/runs?kind=owners").length).toBeGreaterThan(1));
+  });
+
+  it("says whose last ACH draw came back, and asks before paying them by ACH again", async () => {
+    const returned = { on: "2026-11-14", reason: "Account closed" };
+    const owners = [{ ...line(1, "900.00"), payout_method: "EFT" as const, ach_returned: returned }, line(2, "250.50")];
+    const fetch = server({
+      "/api/payables/owners": owners,
+      "/api/payables/draws/batch": [
+        { account: "a1", owner: "Owner 1", property: "Property 1", amount: "900.00", transfer_id: "t1" },
+      ],
+    });
+    render(<PayOwnersPage me={ME} />);
+    const first = await screen.findByRole("row", { name: "Owner 1, Property 1" });
+    expect(within(first).getByTestId("ach-returned").textContent).toBe("Last ACH returned 11/14/2026: Account closed");
+    fireEvent.click(screen.getByLabelText("Pay Owner 1, Property 1"));
+    fireEvent.click(screen.getByRole("button", { name: "Pay $900.00" }));
+    const confirm = screen.getByRole("alertdialog");
+    expect(confirm.textContent).toContain(
+      "The bank returned the last ACH draw of Owner 1: pay only once their bank account is checked.",
+    );
+    fireEvent.click(within(confirm).getByRole("button", { name: "Pay" }));
+    await vi.waitFor(() => expect(posted(fetch)).toHaveLength(1));
+    expect(posted(fetch)[0]?.[1]).toMatchObject({ bank_checked: true, payouts: [{ account: "a1", method: "EFT" }] });
+    // Paid by check instead, nothing is asked of their bank account.
+    cleanup();
+    const again = server({ "/api/payables/owners": owners, "/api/payables/draws/batch": [] });
+    render(<PayOwnersPage me={ME} />);
+    await screen.findByRole("row", { name: "Owner 1, Property 1" });
+    fireEvent.click(screen.getByLabelText("Pay Owner 1, Property 1"));
+    fireEvent.change(screen.getByLabelText("Sent by"), { target: { value: "check" } });
+    fireEvent.click(screen.getByRole("button", { name: "Pay $900.00" }));
+    expect(screen.getByRole("alertdialog").textContent).not.toContain("returned");
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Pay" }));
+    await vi.waitFor(() => expect(posted(again)).toHaveLength(1));
+    expect(posted(again)[0]?.[1]).not.toHaveProperty("bank_checked");
   });
 
   it("says when an owner paid by ACH has no bank account an ACH file could pay", async () => {

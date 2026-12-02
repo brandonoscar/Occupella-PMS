@@ -201,3 +201,42 @@ it (`ci/features.toml`, "stripe-connect").
   stays when it is won; a debit card's exclusion rests on the newer API version for one call;
   Express or OAuth for companies already on Stripe; refunds from Stripe's dashboard (P-028) apply
   here as to a company's own keys. docs/edge-cases.md lists each.
+
+## One Stripe account per trust bank account (the founder, 2026-11-15)
+
+For commercial-real-estate customers, each property LLC banks on its own, and one Stripe account
+pays out to one bank account (docs/edge-cases.md P-034, P-169; migration `20261116000600`).
+
+- **A connected account is a trust bank account's**, not the company's:
+  `trust_connected_accounts.bank_account_id`, an operating account, the latest row of each holding.
+  An admin connects one from the bank account's page (Payments online); onboarding returns there;
+  Company setup lists each with where it stands. A Stripe account is one bank account's, ever.
+- **Each payment goes through its own trust account's**: a tenant's (and an autopay's) through
+  the Stripe account of the trust bank account holding the lease's property's owners' money, an
+  owner's through the one their account sits in (`Resolver.for_bank`). A bank account with none
+  takes none online ("no stripe account"), never another LLC's. `trust_connected_payments` names
+  the bank account, and its trigger refuses a payment started on any account but the one
+  connected for the bank account its money goes to now. Refunds and disputes go through the
+  account the payment started on; the webhook maps a report's `account` to its company, and
+  a report lands only on the payment started on that account, so on its bank account.
+- **Payouts must reach that trust account**: a payment starts only while the last four of the
+  bank account Stripe pays out to equals the trust account's own last four
+  (`trust_bank_last_fours`, kept on the bank account's page; `trust_connected_payout_ok`). Stripe's
+  word is read from the account's `external_accounts`, else `GET /v1/accounts/{id}/external_accounts`
+  (`connect.payout_bank`), on onboarding's return, each `account.updated` and each night. **NOT
+  VERIFIED** whether Stripe shows a platform a Standard account's payout bank at all: no real call
+  was made. Where it doesn't, an admin types the payout bank's last four from the Stripe dashboard
+  and confirms it once (`trust_connected_payout_banks`, source `typed`); Stripe's word, once given,
+  holds. While they differ or either is unknown, the bank account's payments take none online
+  ("payout bank doesn't match"), its page and Company setup say so, and an admin's Dashboard lists
+  it. A typed last four can't notice a later change in Stripe's dashboard: nothing re-reads it.
+- **Keys**: a company's own Stripe keys (or a server's real ones) are one Stripe account too: with
+  one operating account they take its payments as before; with several, only those of the one an
+  admin says they pay out to (Company setup, `trust_payment_key_banks`), the others none (or
+  through a Stripe account connected for each). The payout check is Connect's only.
+- **What was there**: the migration attaches each company's connected account (every row of it)
+  and the payments started on it to the company's **oldest** operating trust bank account, even
+  where the company has several; a company with none keeps its rows unattached and connects again
+  from a bank account's page. Nothing is known of the trust accounts' own numbers, so a connected
+  account takes no payment online after the upgrade until its last four is recorded and Stripe
+  (or an admin) says where it pays out.

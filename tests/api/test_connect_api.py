@@ -36,7 +36,7 @@ from helpers import (
 )
 from people import join_as_owner, join_as_staff, join_as_tenant, tenant_of
 
-from pms import autopay, autopay_homes, connect, deployment, payments
+from pms import autopay, autopay_homes, connect, deployment, nightly, payments
 from pms.api import Settings, create_app, disputes
 from pms.api import connect as connect_api
 from pms.api import online_payments as op
@@ -107,15 +107,32 @@ def turn_on(client, payer="company"):
     ok(client.post("/api/payments/settings", json={"online": True, "ach_fee_payer": payer}), 204)
 
 
-def connect_company(client, outcome="finished"):
-    """An admin presses Connect Stripe and finishes onboarding on the fake platform's page."""
-    url = ok(client.post("/api/payments/connect/start", json={}))["url"]
+# The last four of the company's operating trust account's own number, and of the bank its
+# Stripe account pays out to: alike, so payments go through it (docs/edge-cases.md P-169).
+LAST4 = "4321"
+BANKS = "/api/payments/connect/banks"
+
+
+def first(client):
+    """The company's operating trust bank account's Stripe account, as Company setup lists it."""
+    return ok(client.get("/api/payments/connect"))["banks"][0]
+
+
+def at_bank(pmc, path):
+    return f"{BANKS}/{pmc.operating_bank_id}{path}"
+
+
+def connect_company(client, outcome="finished", payout=LAST4):
+    """An admin records the operating trust account's last four, presses Connect Stripe on its
+    page and finishes onboarding on the fake platform's page, which says Stripe pays out to
+    `payout` (None: Stripe doesn't show where)."""
+    bank = first(client)["bank_account_id"]
+    ok(client.post(f"{BANKS}/{bank}/last-four", json={"last4": LAST4}))
+    url = ok(client.post(f"{BANKS}/{bank}/start", json={}))["url"]
     assert url.startswith("http://testserver/pay/fake-connect#fake_acct_")
     account = url.split("#", 1)[1]
-    ok(
-        client.post(f"/api/payments/connect/fake/accounts/{account}", json={"outcome": outcome}),
-        204,
-    )
+    body = {"outcome": outcome} if payout is None else {"outcome": outcome, "payout_last4": payout}
+    ok(client.post(f"/api/payments/connect/fake/accounts/{account}", json=body), 204)
     return account
 
 
@@ -150,49 +167,55 @@ def test_an_admin_connects_the_companys_stripe_account_and_its_payments_go_throu
     client, conn, staff, pmc
 ):
     shown = ok(client.get("/api/payments/connect"))
-    assert (shown["offered"], shown["platform"], shown["connected"], shown["using"]) == (
+    bank = shown["banks"][0]
+    assert (shown["offered"], shown["platform"], bank["connected"], bank["using"]) == (
         True,
         "fake_connect",
         False,
-        False,
+        False,  # nothing goes through Connect until it connects; the fake partner takes them
     )
+    assert [b["bank_account_id"] for b in shown["banks"]] == [str(pmc.operating_bank_id)]
     assert shown["fees"] == [
         {"method": "ach", "words": "$0.50"},
         {"method": "card", "words": "$0.50"},
     ]
     # Onboarding left wanting: connected, but no charge goes through it yet.
     account = connect_company(client, "wanting")
-    shown = ok(client.get("/api/payments/connect"))
-    assert (shown["connected"], shown["charges_enabled"], shown["using"]) == (True, False, False)
+    shown = first(client)
+    assert (shown["connected"], shown["charges_enabled"]) == (True, False)
     assert shown["requirements_due"] == ["external_account"]
     assert shown["account_ends"] == account[-4:]
+    assert (shown["bank_last4"], shown["payout_last4"], shown["payout_ok"]) == (LAST4, LAST4, True)
     # Back to Stripe's onboarding: the same account, a new link; finished, it takes charges.
-    again = ok(client.post("/api/payments/connect/start", json={}))["url"]
+    again = ok(client.post(at_bank(pmc, "/start"), json={}))["url"]
     assert again.endswith(account)
     ok(
         client.post(f"/api/payments/connect/fake/accounts/{account}", json={"outcome": "finished"}),
         204,
     )
-    shown = ok(client.get("/api/payments/connect"))
+    shown = first(client)
     assert (shown["charges_enabled"], shown["payouts_enabled"], shown["using"]) == (
         True,
         True,
         True,
     )
+    assert shown["why_not"] is None
     assert shown["connected_by"] == "Staff 1"
     assert ok(client.get("/api/payments/settings"))["partner"] == "fake_connect"
     # Nothing on the company's rows names a key; one account, one row.
     rows = conn.execute(
-        "SELECT account_id, partner, livemode, recorded_by FROM trust_connected_accounts"
-        " WHERE pmc_id = %s",
+        "SELECT account_id, partner, livemode, recorded_by, bank_account_id"
+        " FROM trust_connected_accounts WHERE pmc_id = %s",
         (pmc.pmc_id,),
     ).fetchall()
-    assert rows == [(account, "fake_connect", False, staff.person_id)]
-    # Refresh asks the fake platform nothing; disconnected, the server's partner holds again.
-    assert ok(client.post("/api/payments/connect/refresh", json={}))["using"] is True
-    ok(client.post("/api/payments/connect/disconnect", json={}), 204)
-    shown = ok(client.get("/api/payments/connect"))
-    assert (shown["connected"], shown["using"]) == (False, False)
+    assert rows == [(account, "fake_connect", False, staff.person_id, pmc.operating_bank_id)]
+    # Its own page shows the same; refresh asks the fake platform nothing; disconnected, the
+    # server's partner holds again.
+    assert ok(client.get(at_bank(pmc, ""))) == first(client)
+    assert ok(client.post(at_bank(pmc, "/refresh"), json={}))["using"] is True
+    ok(client.post(at_bank(pmc, "/disconnect"), json={}), 204)
+    shown = first(client)
+    assert (shown["connected"], shown["using"], shown["payout_ok"]) == (False, False, False)
     assert ok(client.get("/api/payments/settings"))["partner"] == "fake"
 
 
@@ -203,18 +226,18 @@ def test_only_an_admin_connects_and_only_staff_see_it(
     join_as_staff(clerk, conn, app_conn, pmc, name="Clerk", roles=())
     assert ok(clerk.get("/api/payments/connect"))["may_change"] is False
     refused(
-        clerk.post("/api/payments/connect/start", json={}),
+        clerk.post(at_bank(pmc, "/start"), json={}),
         403,
         "Only an admin can connect or disconnect the company's Stripe account.",
     )
     connect_company(client)
-    refused(clerk.post("/api/payments/connect/disconnect", json={}), 403)
+    refused(clerk.post(at_bank(pmc, "/disconnect"), json={}), 403)
     # The clerk still chooses who pays the card fee (Company setup's area, setup).
     ok(clerk.post("/api/payments/connect/card-fees", json={"card_fee_payer": "tenant"}), 204)
     # No session, or a tenant's, sees nothing.
     with TestClient(client.app) as nobody:
         refused(nobody.get("/api/payments/connect"), 401)
-        refused(nobody.post("/api/payments/connect/start", json={}), 401)
+        refused(nobody.post(at_bank(pmc, "/start"), json={}), 401)
     owner_browser = TestClient(other_client.app)
     join_as_owner(owner_browser, app_conn, pmc)
     refused(owner_browser.get("/api/payments/connect"), 403)
@@ -265,7 +288,7 @@ def test_a_server_without_a_platform_offers_no_connect(database_url, conn, app_c
         shown = ok(browser.get("/api/payments/connect"))
         assert (shown["offered"], shown["platform"]) == (False, None)
         refused(
-            browser.post("/api/payments/connect/start", json={}),
+            browser.post(at_bank(pmc, "/start"), json={}),
             404,
             "This server doesn't offer Stripe Connect.",
         )
@@ -575,6 +598,7 @@ def test_an_owner_adds_money_by_card_and_the_fees_are_the_companys(
     fund_company(conn, pmc)
     assert ok(owner_client.get("/api/payments/connect/owner")) == {
         "connect": True,
+        "accounts": [pmc.owners[0].account],
         "card_max": "10000.00",
     }
     account = pmc.owners[0].account
@@ -644,6 +668,10 @@ def stripe(monkeypatch):
     return answers, calls
 
 
+# The bank account Stripe says a connected account pays out to: the trust account's own.
+PAYOUT_BANK = {"object": "bank_account", "currency": "usd", "last4": LAST4}
+
+
 def stripe_settings(
     database_url, monkeypatch, key=PLATFORM_TEST_KEY, public_url="http://testserver"
 ):
@@ -692,7 +720,8 @@ def test_the_platforms_webhook_maps_each_report_to_the_company_that_connected_it
             ),
             204,
         )
-        assert ok(browser.post("/api/payments/connect/start", json={})) == {
+        ok(browser.post(at_bank(pmc, "/last-four"), json={"last4": LAST4}))
+        assert ok(browser.post(at_bank(pmc, "/start"), json={})) == {
             "url": "https://connect.test/onboarding"
         }
         created = calls[0]["form"]
@@ -719,11 +748,12 @@ def test_the_platforms_webhook_maps_each_report_to_the_company_that_connected_it
             "payouts_enabled": True,
             "details_submitted": True,
             "requirements": {"currently_due": [], "past_due": []},
+            "external_accounts": {"data": [PAYOUT_BANK]},
         }
         assert ok(signed(browser, "acct_Synthetic0001", "account.updated", subject)) == {
             "recorded": True
         }
-        assert ok(browser.get("/api/payments/connect"))["using"] is True
+        assert first(browser)["using"] is True
         # A tenant pays by bank: a direct charge on the company's account with Occupella's fee.
         tenant_browser = TestClient(browser.app)
         join_as_tenant(tenant_browser, conn, app_conn, pmc)
@@ -793,9 +823,9 @@ def test_a_test_mode_report_or_account_never_books_money_on_a_live_server(
         ).fetchone()[0]
         conn.execute("SELECT set_config('trust.staff_id', %s, false)", (str(staff_id),))
         conn.execute(
-            "INSERT INTO trust_connected_accounts (pmc_id, account_id, partner, livemode)"
-            " VALUES (%s, 'acct_SyntheticTest1', 'stripe_connect', false)",
-            (pmc.pmc_id,),
+            "INSERT INTO trust_connected_accounts (pmc_id, account_id, partner, livemode,"
+            " bank_account_id) VALUES (%s, 'acct_SyntheticTest1', 'stripe_connect', false, %s)",
+            (pmc.pmc_id, pmc.operating_bank_id),
         )
         conn.execute(
             "INSERT INTO trust_connected_account_states (pmc_id, account_id, charges_enabled,"
@@ -804,14 +834,14 @@ def test_a_test_mode_report_or_account_never_books_money_on_a_live_server(
             (pmc.pmc_id,),
         )
         conn.execute("SELECT set_config('trust.staff_id', '', false)")
-        assert ok(browser.get("/api/payments/connect"))["using"] is False
+        assert first(browser)["using"] is False
         # Its test-mode report is acknowledged and never recorded.
         subject = {"id": "acct_SyntheticTest1", "charges_enabled": False}
         assert ok(signed(browser, "acct_SyntheticTest1", "account.updated", subject, False)) == {
             "recorded": False
         }
         # Connect Stripe on the live server makes a live account in place of the test one.
-        ok(browser.post("/api/payments/connect/start", json={}))
+        ok(browser.post(at_bank(pmc, "/start"), json={}))
         latest = connect.connection_of(conn, pmc.pmc_id)
         assert (latest.account, latest.livemode) == ("acct_SyntheticLive1", True)
 
@@ -862,7 +892,7 @@ def test_disconnecting_stops_autopays_saved_at_the_account_and_another_accounts_
         == "started"
     )
     # Disconnected: the autopay saved at the account stops, saying why.
-    ok(client.post("/api/payments/connect/disconnect", json={}), 204)
+    ok(client.post(at_bank(pmc, "/disconnect"), json={}), 204)
     shown = ok(tenant_client.get(f"/api/payments/leases/{lease}/autopay"))["autopays"][0]
     assert shown["stopped"] == "account changed"
     # A payment started through it still reports in, though the account is disconnected.
@@ -871,7 +901,7 @@ def test_disconnecting_stops_autopays_saved_at_the_account_and_another_accounts_
         ok(tenant_client.get(f"/api/payments/connect/fake/payments/{started['id']}"))["status"]
         == "paid"
     )
-    refused(client.post("/api/payments/connect/disconnect", json={}), 404)
+    refused(client.post(at_bank(pmc, "/disconnect"), json={}), 404)
     assert account.startswith("fake_acct_")
 
 
@@ -897,15 +927,21 @@ def test_an_autopay_saved_at_an_account_the_company_replaced_stops_at_its_due_da
     # before, say): the card saved at the first can't be charged there.
     with acting_as(conn, staff.person_id):
         conn.execute(
-            "INSERT INTO trust_connected_accounts (pmc_id, account_id, partner, livemode)"
-            " VALUES (%s, 'fake_acct_Replacement01', 'fake_connect', false)",
-            (pmc.pmc_id,),
+            "INSERT INTO trust_connected_accounts (pmc_id, account_id, partner, livemode,"
+            " bank_account_id) VALUES (%s, 'fake_acct_Replacement01', 'fake_connect', false, %s)",
+            (pmc.pmc_id, pmc.operating_bank_id),
         )
     conn.execute(
         "INSERT INTO trust_connected_account_states (pmc_id, account_id, charges_enabled,"
         " payouts_enabled, details_submitted, reported_at)"
         " VALUES (%s, 'fake_acct_Replacement01', true, true, true, now())",
         (pmc.pmc_id,),
+    )
+    # It pays out to the trust account too: only the account changed.
+    conn.execute(
+        "INSERT INTO trust_connected_payout_banks (pmc_id, account_id, source, last4,"
+        " reported_at) VALUES (%s, 'fake_acct_Replacement01', 'stripe', %s, now())",
+        (pmc.pmc_id, LAST4),
     )
     month = TODAY.replace(day=1)
     done = ok(
@@ -959,48 +995,58 @@ def test_stripe_failing_to_connect_or_naming_another_companys_account_connects_n
         join_as_staff(browser, conn, app_conn, pmc)
         # Nothing connected yet: nothing to ask Stripe about.
         refused(
-            browser.post("/api/payments/connect/refresh", json={}),
+            browser.post(at_bank(pmc, "/refresh"), json={}),
             404,
-            "The company hasn't connected a Stripe account.",
+            "This trust bank account has no Stripe account connected.",
         )
         # Stripe down as the account is made, or as its onboarding link is: try again, and
         # nothing is kept (the request's transaction rolls back).
         answers[("POST", "/accounts")] = payments.PartnerFailed("Stripe answered HTTP 500")
-        refused(browser.post("/api/payments/connect/start", json={}), 502, op.PARTNER_DOWN)
+        refused(browser.post(at_bank(pmc, "/start"), json={}), 502, op.PARTNER_DOWN)
         answers[("POST", "/accounts")] = {"id": acct}
         answers[("POST", "/account_links")] = payments.PartnerFailed("Stripe didn't answer")
-        refused(browser.post("/api/payments/connect/start", json={}), 502, op.PARTNER_DOWN)
+        refused(browser.post(at_bank(pmc, "/start"), json={}), 502, op.PARTNER_DOWN)
         assert connect.connection_of(conn, pmc.pmc_id) is None
         # Tried again: the same idempotency key each time, so Stripe makes one account.
         answers[("POST", "/account_links")] = {"url": "https://connect.stripe.test/setup/1"}
-        ok(browser.post("/api/payments/connect/start", json={}))
+        ok(browser.post(at_bank(pmc, "/start"), json={}))
         keys = [call["key"] for call in calls if call["path"] == "/accounts"]
         assert keys == [f"account-{pmc.pmc_id}-0"] * 3
         assert connect.connection_of(conn, pmc.pmc_id).account == acct
-        # Refresh asks Stripe what the account is now, and keeps what it says.
+        # Refresh asks Stripe what the account is now, and where it pays out, and keeps what it
+        # says: with the trust account's own last four not on file, nothing goes through it.
         answers[("GET", f"/accounts/{acct}")] = {
             "id": acct,
             "charges_enabled": True,
             "payouts_enabled": False,
             "details_submitted": True,
             "requirements": {"currently_due": ["external_account"], "past_due": []},
+            "external_accounts": {"data": [PAYOUT_BANK]},
         }
-        shown = ok(browser.post("/api/payments/connect/refresh", json={}))
+        shown = ok(browser.post(at_bank(pmc, "/refresh"), json={}))
         assert (shown["charges_enabled"], shown["payouts_enabled"], shown["using"]) == (
             True,
             False,
-            True,
+            False,
         )
+        assert (shown["payout_last4"], shown["payout_source"], shown["bank_last4"]) == (
+            LAST4,
+            "stripe",
+            None,
+        )
+        assert shown["why_not"] == "payout bank doesn't match"
         assert shown["requirements_due"] == ["external_account"]
+        shown = ok(browser.post(at_bank(pmc, "/last-four"), json={"last4": LAST4}))
+        assert (shown["payout_ok"], shown["using"], shown["why_not"]) == (True, True, None)
         answers[("GET", f"/accounts/{acct}")] = payments.PartnerFailed("timed out")
-        refused(browser.post("/api/payments/connect/refresh", json={}), 502, op.PARTNER_DOWN)
+        refused(browser.post(at_bank(pmc, "/refresh"), json={}), 502, op.PARTNER_DOWN)
         # Another company that Stripe answers with this company's account is refused: an account
         # is one company's (the database checks it too).
         other = make_pmc(conn)
         theirs = TestClient(browser.app)
         join_as_staff(theirs, conn, app_conn, other, name="Staff 2")
         refused(
-            theirs.post("/api/payments/connect/start", json={}),
+            theirs.post(at_bank(other, "/start"), json={}),
             409,
             "That Stripe account is another company's.",
         )
@@ -1020,13 +1066,15 @@ def connected_through_stripe(browser, answers, conn, app_conn, pmc):
     )
     answers[("POST", "/accounts")] = {"id": acct}
     answers[("POST", "/account_links")] = {"url": "https://connect.stripe.test/setup/1"}
-    ok(browser.post("/api/payments/connect/start", json={}))
+    ok(browser.post(at_bank(pmc, "/last-four"), json={"last4": LAST4}))
+    ok(browser.post(at_bank(pmc, "/start"), json={}))
     subject = {
         "id": acct,
         "charges_enabled": True,
         "payouts_enabled": True,
         "details_submitted": True,
         "requirements": {"currently_due": [], "past_due": []},
+        "external_accounts": {"data": [PAYOUT_BANK]},
     }
     ok(signed(browser, acct, "account.updated", subject))
     return acct
@@ -1291,19 +1339,39 @@ def test_the_fake_platforms_pages_answer_only_for_their_own_accounts_payments_an
         404,
     )
     # Its onboarding page says whose account it is and whether it takes charges yet.
-    url = ok(client.post("/api/payments/connect/start", json={}))["url"]
+    url = ok(client.post(at_bank(pmc, "/start"), json={}))["url"]
     account = url.split("#", 1)[1]
     page = f"/api/payments/connect/fake/accounts/{account}"
     company = conn.execute(
         "SELECT display_name FROM trust_pmcs WHERE pmc_id = %s", (pmc.pmc_id,)
     ).fetchone()[0]
-    assert ok(client.get(page)) == {"company": company, "charges_enabled": False}
+    assert ok(client.get(page)) == {
+        "company": company,
+        "charges_enabled": False,
+        "bank_account_id": str(pmc.operating_bank_id),
+        "bank_account": "Synthetic operating trust account",
+        "bank_last4": None,
+    }
     ok(client.post(page, json={"outcome": "finished"}), 204)
-    assert ok(client.get(page)) == {"company": company, "charges_enabled": True}
+    assert ok(client.get(page)) == {
+        "company": company,
+        "charges_enabled": True,
+        "bank_account_id": str(pmc.operating_bank_id),
+        "bank_account": "Synthetic operating trust account",
+        "bank_last4": None,
+    }
+    refused(client.post(page, json={"outcome": "finished", "payout_last4": "12345"}), 422)
     unknown = "/api/payments/connect/fake/accounts/fake_acct_Unknown000001"
     refused(client.get(unknown), 404, "no such account at the fake platform")
     refused(client.post(unknown, json={"outcome": "finished"}), 404)
     refused(tenant_client.get(f"/api/payments/connect/fake/autopay/{uuid4()}"), 404)
+    # Stripe didn't show where the account pays out: nothing goes through it until an admin
+    # records the trust account's last four and types the payout bank's from Stripe's dashboard.
+    viewed = ok(tenant_client.get(f"/api/payments/leases/{lease}"))
+    assert (viewed["available"], viewed["why_not"]) == (False, "payout bank doesn't match")
+    ok(client.post(at_bank(pmc, "/last-four"), json={"last4": LAST4}))
+    shown = ok(client.post(at_bank(pmc, "/payout-bank"), json={"last4": LAST4}))
+    assert (shown["payout_source"], shown["payout_ok"], shown["using"]) == ("typed", True, True)
     # A payment the bank refused, or one the tenant left Stripe's page without paying, moves
     # nothing: the lease still owes it.
     owner_before = balance(conn, pmc.owners[0].account)
@@ -1593,7 +1661,7 @@ def test_with_email_on_disconnecting_tells_each_tenant_whose_autopay_stopped(
         201,
     )
     ok(renter.post(f"/api/payments/connect/fake/autopay/{made['id']}", json={}), 204)
-    ok(mailing.post("/api/payments/connect/disconnect", json={}), 204)
+    ok(mailing.post(at_bank(pmc, "/disconnect"), json={}), 204)
     [(body,)] = stopped_emails(conn, made["id"])
     assert autopay.STOPPED_BY_ITSELF["account changed"] in body
     assert "Test bank ••••0000" in body
@@ -1623,15 +1691,20 @@ def test_with_email_on_an_autopay_at_a_replaced_account_stops_at_its_due_day_tel
     replacement = f"fake_acct_{uuid4().hex[:16]}"
     with acting_as(conn, staff.person_id):
         conn.execute(
-            "INSERT INTO trust_connected_accounts (pmc_id, account_id, partner, livemode)"
-            " VALUES (%s, %s, 'fake_connect', false)",
-            (pmc.pmc_id, replacement),
+            "INSERT INTO trust_connected_accounts (pmc_id, account_id, partner, livemode,"
+            " bank_account_id) VALUES (%s, %s, 'fake_connect', false, %s)",
+            (pmc.pmc_id, replacement, pmc.operating_bank_id),
         )
     conn.execute(
         "INSERT INTO trust_connected_account_states (pmc_id, account_id, charges_enabled,"
         " payouts_enabled, details_submitted, reported_at)"
         " VALUES (%s, %s, true, true, true, now())",
         (pmc.pmc_id, replacement),
+    )
+    conn.execute(
+        "INSERT INTO trust_connected_payout_banks (pmc_id, account_id, source, last4,"
+        " reported_at) VALUES (%s, %s, 'stripe', %s, now())",
+        (pmc.pmc_id, replacement, LAST4),
     )
     month = TODAY.replace(day=1)
     done = ok(
@@ -1676,3 +1749,240 @@ def test_a_tenant_turning_autopay_off_as_the_company_disconnects_is_stopped_once
     assert conn.execute(
         "SELECT why FROM trust_autopay_stops WHERE autopay_id = %s", (mine,)
     ).fetchall() == [("tenant",)]
+
+
+# --- refunds through Connect (migration 20261116000100) -----------------------------------------
+
+
+def refund(client, payment, amount):
+    return client.post(
+        "/api/payments/refunds",
+        json={"payment_id": str(payment), "amount": amount, "request_id": str(uuid4())},
+    )
+
+
+def test_a_payment_through_the_fake_platform_is_refunded_at_once(
+    client, tenant_client, owner_client, conn, app_conn, staff, tenant, lease, pmc
+):
+    turn_on(client)
+    connect_company(client)
+    fund_company(conn, pmc)
+    payment = pay(tenant_client, lease, "300.00", "card")["id"]
+    says(client, payment, "paid")
+    owner = balance(conn, pmc.owners[0].account)
+    done = ok(refund(client, payment, "300.00"), 201)
+    assert (done["status"], done["booked"]) == ("succeeded", True)
+    assert balance(conn, pmc.owners[0].account) == owner - Decimal("300.00")
+    # An owner's payment through it, back out of their account.
+    join_as_owner(owner_client, app_conn, pmc)
+    account = pmc.owners[0].account
+    theirs = ok(
+        owner_client.post(
+            "/api/payments/connect/owner/checkout",
+            json={"account_id": account, "amount": "80.00", "method": "ach"},
+        ),
+        201,
+    )["id"]
+    says(client, theirs, "paid")
+    held = balance(conn, account)
+    assert ok(refund(client, theirs, "80.00"), 201)["booked"]
+    assert balance(conn, account) == held - Decimal("80.00")
+
+
+def test_a_refund_through_stripe_connect_is_on_the_payments_account_keeping_occupellas_fee(
+    database_url, monkeypatch, stripe, conn, app_conn, pmc, lease
+):
+    answers, calls = stripe
+    tag = uuid4().hex[:10]
+    with TestClient(create_app(stripe_settings(database_url, monkeypatch))) as browser:
+        acct = connected_through_stripe(browser, answers, conn, app_conn, pmc)
+        renter = TestClient(browser.app)
+        join_as_tenant(renter, conn, app_conn, pmc)
+        fund_company(conn, pmc)
+        answers[("POST", "/checkout/sessions")] = {
+            "id": f"cs_Synthetic2{tag}",
+            "url": f"https://checkout.stripe.test/c/cs_Synthetic2{tag}",
+        }
+        started = pay(renter, lease, "500.00", "card")
+        intent = f"pi_Synthetic2{tag}"
+        answers[("GET", f"/payment_intents/{intent}")] = {
+            "amount": 50000,
+            "latest_charge": {"balance_transaction": {"fee": 1500}},
+            "metadata": {"payment_id": started["id"]},
+        }
+        answers[("GET", f"/checkout/sessions/cs_Synthetic2{tag}")] = {"payment_intent": intent}
+        paid = {
+            "id": f"cs_Synthetic2{tag}",
+            "object": "checkout.session",
+            "payment_status": "paid",
+            "client_reference_id": started["id"],
+            "payment_intent": intent,
+        }
+        ok(signed(browser, acct, "checkout.session.completed", paid))
+        owner = balance(conn, pmc.owners[0].account)
+        answers[("POST", "/refunds")] = {
+            "id": f"re_Synthetic2{tag}",
+            "amount": 10000,
+            "status": "pending",
+            "metadata": {},
+        }
+        asked = ok(refund(browser, started["id"], "100.00"), 201)
+        assert asked["status"] == "pending"
+        [sent] = [c for c in calls if (c["method"], c["path"]) == ("POST", "/refunds")]
+        assert (sent["account"], sent["form"]["refund_application_fee"]) == (acct, "false")
+        assert sent["form"]["payment_intent"] == intent
+        said = {
+            "id": f"re_Synthetic2{tag}",
+            "object": "refund",
+            "amount": 10000,
+            "status": "succeeded",
+            "payment_intent": intent,
+            "metadata": {"payment_id": started["id"], "refund_id": asked["id"]},
+        }
+        # Its report books it once, however often it comes.
+        assert ok(signed(browser, acct, "refund.updated", said)) == {"recorded": True}
+        assert ok(signed(browser, acct, "refund.updated", said)) == {"recorded": True}
+        assert balance(conn, pmc.owners[0].account) == owner - Decimal("100.00")
+        # A dispute for part of the rest: only that part comes back (P-167).
+        dispute = {
+            "id": f"du_Synthetic2{tag}",
+            "payment_intent": intent,
+            "amount": 15000,
+            "status": "needs_response",
+            "balance_transactions": [{"amount": -15000, "fee": 1500}],
+        }
+        ok(signed(browser, acct, "charge.dispute.created", dispute))
+        assert balance(conn, pmc.owners[0].account) == owner - Decimal("250.00")
+        flagged = ok(browser.get("/api/today"))["part_disputes"]
+        assert [(f["disputed"], f["paid"]) for f in flagged] == [("150.00", "500.00")]
+
+
+def test_a_refund_through_connect_the_books_no_longer_hold_is_kept_and_waits_saying_why(
+    database_url, monkeypatch, stripe, conn, app_conn, pmc, lease
+):
+    """docs/edge-cases.md P-181: Stripe says a refund of a whole $1,500.00 succeeded after the
+    move-out gave its $300.00 of prepaid rent back to the tenant. The report is acknowledged and
+    kept; nothing moves; the refund waits on Banking saying what the books still hold."""
+    answers, _ = stripe
+    tag = uuid4().hex[:10]
+    with TestClient(create_app(stripe_settings(database_url, monkeypatch))) as browser:
+        acct = connected_through_stripe(browser, answers, conn, app_conn, pmc)
+        renter = TestClient(browser.app)
+        join_as_tenant(renter, conn, app_conn, pmc)
+        fund_company(conn, pmc)
+        answers[("POST", "/checkout/sessions")] = {
+            "id": f"cs_Synthetic3{tag}",
+            "url": f"https://checkout.stripe.test/c/cs_Synthetic3{tag}",
+        }
+        started = pay(renter, lease, "1500.00", "card")
+        intent = f"pi_Synthetic3{tag}"
+        answers[("GET", f"/payment_intents/{intent}")] = {
+            "amount": 150000,
+            "latest_charge": {"balance_transaction": {"fee": 1500}},
+            "metadata": {"payment_id": started["id"]},
+        }
+        answers[("GET", f"/checkout/sessions/cs_Synthetic3{tag}")] = {"payment_intent": intent}
+        paid = {
+            "id": f"cs_Synthetic3{tag}",
+            "object": "checkout.session",
+            "payment_status": "paid",
+            "client_reference_id": started["id"],
+            "payment_intent": intent,
+        }
+        ok(signed(browser, acct, "checkout.session.completed", paid))
+        answers[("POST", "/refunds")] = {
+            "id": f"re_Synthetic3{tag}",
+            "amount": 150000,
+            "status": "pending",
+            "metadata": {},
+        }
+        asked = ok(refund(browser, started["id"], "1500.00"), 201)
+        # Move-out: the lease ended yesterday, and the tenant's prepaid rent went back today.
+        ok(browser.post(f"/api/move-out/{lease}/end", json={"ends_on": str(TODAY - DAY)}), 204)
+        back = {"request_id": str(uuid4()), "on": str(TODAY)}
+        assert (
+            ok(browser.post(f"/api/move-out/{lease}/return", json=back), 201)["prepaid_returned"]
+            == "300.00"
+        )
+        owner = balance(conn, pmc.owners[0].account)
+        said = {
+            "id": f"re_Synthetic3{tag}",
+            "object": "refund",
+            "amount": 150000,
+            "status": "succeeded",
+            "payment_intent": intent,
+            "metadata": {"payment_id": started["id"], "refund_id": asked["id"]},
+        }
+        assert ok(signed(browser, acct, "refund.updated", said)) == {"recorded": True}
+        assert ok(signed(browser, acct, "refund.updated", said)) == {"recorded": True}
+        assert conn.execute(
+            "SELECT outcome FROM trust_refund_outcomes WHERE refund_id = %s", (asked["id"],)
+        ).fetchall() == [("succeeded",)]
+        assert balance(conn, pmc.owners[0].account) == owner
+        assert not conn.execute(
+            "SELECT 1 FROM pgledger_transfers WHERE metadata ->> 'key' = %s",
+            (f"refund/{asked['id']}",),
+        ).fetchone()
+        waiting = ok(browser.get("/api/payments/waiting"))
+        assert [(w["what"], w["owner_short"], w["books_hold"]) for w in waiting] == [
+            ("refund", None, "1200.00")
+        ]
+
+
+def test_each_night_stripe_is_asked_where_each_account_pays_out_and_a_move_stops_payments(
+    database_url, monkeypatch, stripe, conn, app_conn, pmc, lease
+):
+    """docs/edge-cases.md P-169: re-checked each night, as when the account's state is refreshed
+    or reported."""
+    answers, calls = stripe
+    # A second LLC's trust account, with no Stripe account: nothing is asked of it.
+    conn.execute(
+        "INSERT INTO trust_bank_accounts (pmc_id, kind, display_name)"
+        " VALUES (%s, 'operating', 'Synthetic LLC two trust account')",
+        (pmc.pmc_id,),
+    )
+    with TestClient(create_app(stripe_settings(database_url, monkeypatch))) as browser:
+        acct = connected_through_stripe(browser, answers, conn, app_conn, pmc)
+        assert first(browser)["using"] is True
+        resolver = browser.app.state.payments
+        moved = {
+            "id": acct,
+            "charges_enabled": True,
+            "payouts_enabled": True,
+            "details_submitted": True,
+            "external_accounts": {"data": [{**PAYOUT_BANK, "last4": "9999"}]},
+        }
+        answers[("GET", f"/accounts/{acct}")] = moved
+        nightly.run_pmc(conn, pmc.pmc_id, TODAY, "http://testserver", partner=resolver)
+        asked = [c["path"] for c in calls if c["method"] == "GET" and "/accounts/" in c["path"]]
+        assert asked == [f"/accounts/{acct}"]
+        shown = first(browser)
+        assert (shown["payout_last4"], shown["using"], shown["why_not"]) == (
+            "9999",
+            False,
+            "payout bank doesn't match",
+        )
+        renter = TestClient(browser.app)
+        join_as_tenant(renter, conn, app_conn, pmc)
+        refused(
+            renter.post(
+                f"/api/payments/connect/leases/{lease}/checkout",
+                json={"amount": "100.00", "method": "ach"},
+            ),
+            409,
+            "Online payments aren't available.",
+        )
+        # The same again writes nothing new; Stripe down, the run goes on and what was known holds.
+        nightly.run_pmc(conn, pmc.pmc_id, TODAY, "http://testserver", partner=resolver)
+        answers[("GET", f"/accounts/{acct}")] = payments.PartnerFailed("timed out")
+        nightly.run_pmc(conn, pmc.pmc_id, TODAY, "http://testserver", partner=resolver)
+        assert conn.execute(
+            "SELECT count(*) FROM trust_connected_payout_banks WHERE account_id = %s", (acct,)
+        ).fetchone() == (2,)
+        assert first(browser)["payout_last4"] == "9999"
+        # Stripe's report says it pays out to the trust account again: payments go through it.
+        back = {**moved, "external_accounts": {"data": [PAYOUT_BANK]}}
+        # (Stripe said it after the night asked: the latest said holds.)
+        later = datetime.now(UTC) + timedelta(seconds=2)
+        ok(signed(browser, acct, "account.updated", back, created=later))
+        assert first(browser)["using"] is True

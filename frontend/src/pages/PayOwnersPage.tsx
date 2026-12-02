@@ -23,6 +23,7 @@ import { requestId } from "../rent";
 import { scopeParams, useScope } from "../scope";
 import { GoLink } from "./NeedsAttention";
 import { PayoutFiles } from "./PayoutFiles";
+import { SentPayouts } from "./PayoutsSent";
 import { STAFF_NAV } from "./staffNav";
 import { useRecord } from "./useRecord";
 
@@ -83,6 +84,11 @@ export function PayOwnersPage({ me }: { me: Me }) {
   const payouts = Object.entries(chosen).map(([account, amount]) => ({ account, amount, method: methodOf(account) }));
   const methods = [...new Set(payouts.map((p) => p.method))];
   const total = sumMoney(payouts.map((p) => p.amount || "0"));
+  // Owners paid by ACH now whose last ACH draw the bank returned (P-115): asked about first.
+  const returned = [...new Set(payouts.filter((p) => p.method === "EFT")
+    .map((p) => (owners ?? []).find((o) => o.account === p.account))
+    .filter((o): o is OwnerMoney => Boolean(o?.ach_returned))
+    .map((o) => o.owner))];
   const allChosen = payable.length > 0 && payable.every((o) => o.account in chosen);
 
   function choose(owner: OwnerMoney, yes: boolean) {
@@ -143,11 +149,15 @@ export function PayOwnersPage({ me }: { me: Me }) {
         <Form className="flex flex-col gap-4" onSubmit={(event) => {
           event.preventDefault();
           const question = `Pay ${money(total)} to ${payouts.length} owner account${payouts.length === 1 ? "" : "s"} by ${how} on ${usDate(on)}?`
-            + (files ? ` The PMS ${files}; the bank moves the money.` : "");
+            + (files ? ` The PMS ${files}; the bank moves the money.` : "")
+            + (returned.length > 0
+              ? ` The bank returned the last ACH draw of ${returned.join(", ")}: pay only once their bank account is checked.`
+              : "");
           ask(question, async () => {
             const body = {
               request_id: id, on, method: sentBy === "each" ? "check" : sentBy, payouts, output,
               ...(usingRun ? { draw_run_id: usingRun } : {}),
+              ...(returned.length > 0 ? { bank_checked: true } : {}),
             };
             if (await record<OwnerPaid[]>("/api/payables/draws/batch", body,
               (paid) => paidSummary(paid, methods) + (output === "file" ? " Their files are under Payout files below." : ""))) {
@@ -203,6 +213,11 @@ export function PayOwnersPage({ me }: { me: Me }) {
                       {row.payout_method === "EFT" && row.bank_on_file === false && (
                         <span className="block text-sm text-danger">No bank account: an ACH file can't pay them</span>
                       )}
+                      {row.ach_returned && (
+                        <span className="block text-sm text-danger" data-testid="ach-returned">
+                          Last ACH returned {usDate(row.ach_returned.on)}: {row.ach_returned.reason}
+                        </span>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -237,6 +252,7 @@ export function PayOwnersPage({ me }: { me: Me }) {
         </Form>
       )}
       <PayoutFiles query={{ kind: "owners" }} runs={runs} />
+      <SentPayouts query={{ kind: "owners" }} title="Owner draws paid" runs={runs} onChange={() => setRuns((n) => n + 1)} />
       {prompt}
     </Shell>
   );

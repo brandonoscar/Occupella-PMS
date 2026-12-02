@@ -127,6 +127,9 @@ TABLES = {
     "trust_unapplied_receipts": {"SELECT", "INSERT"},
     "trust_unapplied_applications": {"SELECT", "INSERT"},
     "trust_unapplied_refunds": {"SELECT"},
+    # Unapplied cash recorded as an owner's contribution (migration 20261116000210): written only
+    # by trust_contribute_unapplied_cash.
+    "trust_unapplied_contributions": {"SELECT"},
     # Deposits the owner holds, outside trust (migration 20261106000241), and what the owner did
     # with each at move-out: records the app writes; no money moves.
     "trust_owner_held_deposits": {"SELECT", "INSERT"},
@@ -135,7 +138,19 @@ TABLES = {
     # back (migration 20261115000100): written only by trust_cover_returned_payment and
     # trust_repay_company_advance.
     "trust_company_advances": {"SELECT"},
+    # What the company gave back of a fee it keeps, a lease end's credit of it paid out as prepaid
+    # rent (migration 20261116000220): written only by trust_give_back_company_fees.
+    "trust_company_fee_givebacks": {"SELECT"},
     "trust_company_advance_repayments": {"SELECT"},
+    # Refunds of payments online (migration 20261116000100): staff's request, or one the partner
+    # reports, and what the partner said became of it, each an insert; the money moves only
+    # through trust_post_transfers and trust_reverse_payment.
+    "trust_refunds": {"SELECT", "INSERT"},
+    "trust_refund_outcomes": {"SELECT", "INSERT"},
+    # A payout whose money came back, and a check voided (migration 20261116000400): written
+    # only by trust_return_payout and trust_void_check.
+    "trust_payout_returns": {"SELECT"},
+    "trust_check_voids": {"SELECT"},
     # QuickBooks names (migration 0102): staff name a ledger account for QuickBooks; the latest
     # row holds, so a change is an insert. The ids order the rows.
     "trust_quickbooks_accounts": {"SELECT", "INSERT"},
@@ -204,6 +219,8 @@ TABLES = {
     # Bank statements: staff import them; matches are written only by their functions.
     "trust_bank_statements": {"SELECT", "INSERT"},
     "trust_bank_statement_lines": {"SELECT", "INSERT"},
+    # A statement imported by mistake, removed (migration 20261116000410): staff record it.
+    "trust_bank_statement_removals": {"SELECT", "INSERT"},
     "trust_bank_matches": {"SELECT"},
     "trust_bank_match_lines": {"SELECT"},
     "trust_bank_match_transfers": {"SELECT"},
@@ -299,6 +316,14 @@ TABLES = {
     # the app inserts it at that sign-in, through an owner's or a tenant's invite or a staff
     # member's first sign-in.
     "trust_external_identities": {"SELECT", "INSERT"},
+    # Logins brought back, and staff invited again by two admins (migration 20261116000500):
+    # each an admin's insert, which the database checks.
+    "trust_login_enablings": {"SELECT", "INSERT"},
+    "trust_staff_invite_requests": {"SELECT", "INSERT"},
+    "trust_staff_invite_approvals": {"SELECT", "INSERT"},
+    # Each daily backup's result (migration 20261116000510): written by the backup service as the
+    # database's owner; the app reads it for the Dashboard and the admins' email.
+    "trust_backup_runs": {"SELECT"},
     # Years closed (migration 0106): written only by trust_close_year.
     "trust_year_closes": {"SELECT"},
     # The old system's past transactions (migration 0107), never posted.
@@ -345,6 +370,12 @@ TABLES = {
     # A unit's details (migration 0124): bedrooms, bathrooms, square feet and market rent, which
     # staff record; the latest row holds.
     "trust_unit_details": {"SELECT", "INSERT"},
+    # Commercial leases (migration 20261116000300, D-129): a property's use from a day, a
+    # commercial lease's own deposit return days and the day staff record its tenants left; the
+    # latest holds.
+    "trust_property_uses": {"SELECT", "INSERT"},
+    "trust_lease_deposit_return_days": {"SELECT", "INSERT"},
+    "trust_lease_vacate_days": {"SELECT", "INSERT"},
     # Online payments (migration 0150): a company's choices, each payment and what its partner
     # reported. The AI role reads them: amounts, leases, references, no account number.
     "trust_payment_settings": {"SELECT", "INSERT"},
@@ -373,6 +404,12 @@ TABLES = {
     "trust_connected_payments": {"SELECT", "INSERT"},
     "trust_card_fee_settings": {"SELECT", "INSERT"},
     "trust_connect_disputes": {"SELECT", "INSERT"},
+    # One Stripe account per trust bank account (migration 20261116000600, P-034, P-169): a trust
+    # account's own last four, where a connected account pays out, and the trust account a
+    # company's own keys pay out to, each an insert; the AI role reads none of them.
+    "trust_bank_last_fours": {"SELECT", "INSERT"},
+    "trust_connected_payout_banks": {"SELECT", "INSERT"},
+    "trust_payment_key_banks": {"SELECT", "INSERT"},
     # Owner draws and payout files (migration 0153): the draw day, how each owner is paid, payees'
     # bank accounts, what each bank asks in an ACH file, runs of payouts and their files' downloads,
     # each an insert by staff; the draws prepared on the draw day are written only by
@@ -474,6 +511,12 @@ AI_NEVER_READS = {
     "trust_logins",
     # Who a host app signs in as each login (docs/adr/0013-sign-in-through-a-host.md): credentials.
     "trust_external_identities",
+    # Logins brought back and staff invited again: who can sign in (migration 20261116000500).
+    "trust_login_enablings",
+    "trust_staff_invite_requests",
+    "trust_staff_invite_approvals",
+    # The server's backups: the operator's business, maybe in its database's words.
+    "trust_backup_runs",
     "trust_invites",
     "trust_sessions",
     "trust_session_activity",
@@ -529,6 +572,12 @@ AI_NEVER_READS = {
     "trust_connected_accounts",
     "trust_connected_account_states",
     "trust_connected_payments",
+    # A trust account's own number's last four, where a connected account pays out, and which
+    # trust account a company's keys pay out to (migration 20261116000600): bank account details,
+    # as payees' bank accounts are, and what a charge on the company's account names.
+    "trust_bank_last_fours",
+    "trust_connected_payout_banks",
+    "trust_payment_key_banks",
     "trust_announcements",
     "trust_announcement_removals",
     # The company's mailing address, with the fee terms new properties start with (ADR 0006).
@@ -644,6 +693,8 @@ FUNCTIONS = {
     "trust_check_unapplied_receipt()": set(),
     "trust_check_unapplied_use()": set(),
     "trust_refund_unapplied_cash(uuid,uuid,numeric,text,text,text,timestamptz)": {"trust_app"},
+    # ... and recorded as an owner's contribution (migration 20261116000210).
+    "trust_contribute_unapplied_cash(uuid,uuid,text,numeric,text,timestamptz)": {"trust_app"},
     "trust_check_owner_held_deposit()": set(),
     # The company covers an owner's shortfall when a payment bounces, and the owner pays it back
     # (migration 20261115000100): what a bounce would leave short, what is owed back, the two
@@ -654,7 +705,31 @@ FUNCTIONS = {
     "trust_cover_returned_payment(uuid,text,text,timestamptz)": {"trust_app"},
     "trust_repay_company_advance(uuid,text,numeric,text,timestamptz)": {"trust_app"},
     "trust_check_company_advance()": set(),
+    # What is owed back of fees the company keeps that a lease end credited, and the write path
+    # that gives it back (migration 20261116000220).
+    "trust_company_fees_owed_back(uuid,uuid)": {"trust_app"},
+    "trust_give_back_company_fees(uuid,uuid,timestamptz)": {"trust_app"},
     "trust_refuse_matching_an_advance()": set(),
+    # Refunds (migration 20261116000100): a refund's check (never more than was paid, a signer
+    # of the account), and the company's cover of what a refund or a part return leaves short.
+    "trust_check_refund()": set(),
+    "trust_cover_take_back(uuid,text,text,text[],numeric[],text,timestamptz)": {"trust_app"},
+    # Payouts that come back, and checks voided (migration 20261116000400): the two write paths,
+    # what is paid of a bill less what came back, a payout's check number today, the next check
+    # number, and the helpers and triggers they run as the owner.
+    "trust_return_payout(uuid,text,date,text,text)": {"trust_app"},
+    "trust_void_check(uuid,text,boolean,date,text,text)": {"trust_app"},
+    "trust_bill_paid(uuid)": {"trust_app"},
+    "trust_payout_check_number(text)": {"trust_app"},
+    "trust_next_check_number(uuid,uuid)": {"trust_app"},
+    "trust_payout_of(uuid,text)": set(),
+    "trust_put_payout_back(uuid,text,text,date,text,text,uuid)": set(),
+    "trust_check_payout_return_signer()": set(),
+    "trust_check_check_void_signer()": set(),
+    # A statement removed (migration 20261116000410): its checks, and that no line of it is
+    # matched.
+    "trust_check_bank_statement_removal()": set(),
+    "trust_refuse_matching_a_removed_line()": set(),
     "trust_check_owner_held_outcome()": set(),
     # A company's time zone and its day (migration 20261104000900): read from its profile, which
     # the AI role never reads.
@@ -666,6 +741,10 @@ FUNCTIONS = {
     "trust_schema_versions()": {"trust_app"},
     # A property's ownership shares in force on a day, and an amount split by them (0094).
     "trust_ownership_on(uuid,date)": {"trust_app"},
+    # A property's use on a day, residential with none on file, and the check that the day a
+    # lease's tenants left is of the lease and has come (migration 20261116000300).
+    "trust_property_use(uuid,date)": {"trust_app"},
+    "trust_check_vacate_day()": set(),
     "trust_split_by_ownership(uuid,date,numeric)": {"trust_app"},
     # A lease's housing assistance on a day, the authority's part of rent, what is open of one of
     # its charges, and the match of its payment to one (migration 0095).
@@ -764,11 +843,25 @@ FUNCTIONS = {
     "trust_check_move_out_notice()": set(),  # a trigger's: no one calls it
     "trust_check_request_change()": set(),  # a trigger's: no one calls it
     "trust_check_text_consent()": set(),  # a trigger's: no one calls it
+    # Logins brought back and staff invited again (migration 20261116000500): triggers', and
+    # whether a login signs in today, which the app asks of an invite.
+    "trust_check_login_enabling()": set(),
+    "trust_check_login_enabled()": set(),
+    "trust_check_staff_invite_request()": set(),
+    "trust_check_staff_invite_approval()": set(),
+    "trust_login_in_use(uuid)": {"trust_app"},
     "trust_check_payment_keys()": set(),  # a trigger's: no one calls it
     "trust_check_connected_account()": set(),  # a trigger's: no one calls it
     "trust_check_connected_account_state()": set(),  # a trigger's: no one calls it
     "trust_check_connected_payment()": set(),  # a trigger's: no one calls it
     "trust_check_connect_dispute()": set(),  # a trigger's: no one calls it
+    "trust_check_connected_payout_bank()": set(),  # a trigger's: no one calls it
+    "trust_check_payment_key_bank()": set(),  # a trigger's: no one calls it
+    # Where a connected account pays out, against the trust account's own last four: the app
+    # asks before a payment starts (migration 20261116000600); the AI role reads neither table.
+    "trust_bank_last_four(uuid)": {"trust_app"},
+    "trust_connected_payout_last4(uuid,text)": {"trust_app"},
+    "trust_connected_payout_ok(uuid,text,uuid)": {"trust_app"},
     "trust_refuse_cancelled_request_order()": set(),  # a trigger's: no one calls it
     "trust_check_autopay()": set(),  # a trigger's: no one calls it
     "trust_check_autopay_run()": set(),  # a trigger's: no one calls it
@@ -1036,12 +1129,26 @@ SECURITY_DEFINER = {
     "trust_report_tax_credit_compliance(uuid,date)",
     # Refunds unapplied cash through the cash, a payout writing the refund only it writes.
     "trust_refund_unapplied_cash(uuid,uuid,numeric,text,text,text,timestamptz)",
+    # Records unapplied cash as an owner's contribution, writing the records only it writes
+    # (migration 20261116000210).
+    "trust_contribute_unapplied_cash(uuid,uuid,text,numeric,text,timestamptz)",
     # Locks the receipt an application or a refund takes from, which the app can't.
     "trust_check_unapplied_use()",
     # The company's cover of a returned payment's shortfall, and its repayment (migration
     # 20261115000100): each posts and writes a record only it writes.
     "trust_cover_returned_payment(uuid,text,text,timestamptz)",
     "trust_repay_company_advance(uuid,text,numeric,text,timestamptz)",
+    # The company's cover of what a refund or a part return leaves an owner short (migration
+    # 20261116000100), and a refund's check, which reads the signers no app role reads.
+    "trust_cover_take_back(uuid,text,text,text[],numeric[],text,timestamptz)",
+    "trust_check_refund()",
+    # Gives back a fee the company keeps, a lease end's credit of it, as prepaid rent, writing
+    # the record only it writes (migration 20261116000220).
+    "trust_give_back_company_fees(uuid,uuid,timestamptz)",
+    # A payout's money back through the cash, and a check voided (migration 20261116000400):
+    # each posts or numbers and writes a record only it writes.
+    "trust_return_payout(uuid,text,date,text,text)",
+    "trust_void_check(uuid,text,boolean,date,text,text)",
     # Reads the chart of accounts for the AI role through the app's helpers (codes, names today,
     # archivals, payees), returning only the chart (migration 20261106000230).
     "trust_report_chart_of_accounts(uuid)",

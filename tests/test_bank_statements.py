@@ -196,7 +196,9 @@ def test_a_statement_covers_days_that_have_come(conn, pmc, staff):
 
 def test_a_file_is_imported_once(conn, pmc, staff):
     january(conn, pmc, staff, [], file_sha256="c" * 64)
-    with refused("duplicate key", psycopg.errors.UniqueViolation):
+    # Once among the statements kept: a removed one's file may come in again (migration
+    # 20261116000410, tests/test_statement_removals.py).
+    with refused("is imported for trust bank account", psycopg.errors.UniqueViolation):
         import_statement(
             conn, pmc.pmc_id, pmc.operating_bank_id, staff, FEB_1, FEB_28, [], file_sha256="c" * 64
         )

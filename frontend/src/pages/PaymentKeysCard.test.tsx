@@ -122,4 +122,41 @@ describe("PaymentKeysCard", () => {
     expect(screen.getByRole("button", { name: "Enter keys" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Actions for Stripe keys" })).toBeTruthy();
   });
+
+  it("with several trust accounts, saves the one the keys pay out to (P-034)", async () => {
+    const banks = [{ id: "b1", name: "LLC one trust" }, { id: "b2", name: "LLC two trust" }];
+    const fetch = server({ ...OWN, banks, pays_out_to: null }, { ...OWN, banks, pays_out_to: "b2" },
+      { ...OWN, banks, pays_out_to: "b2" });
+    render(<PaymentKeysCard />);
+    expect((await screen.findByTestId("keys-pay-out-to")).textContent).toBe(
+      "Your Stripe keys take no payments until you say which trust account Stripe pays out to.",
+    );
+    const save = screen.getByRole("button", { name: "Save payout account" }) as HTMLButtonElement;
+    expect(save.disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText("Stripe pays out to"), { target: { value: "b2" } });
+    fireEvent.click(save);
+    await vi.waitFor(() => expect(screen.getByText("Saved where your Stripe keys pay out.")).toBeTruthy());
+    const post = fetch.mock.calls.find(([path]) => path === "/api/payments/keys/bank");
+    expect(JSON.parse(String(post?.[1]?.body))).toEqual({ bank_account_id: "b2" });
+    await vi.waitFor(() => expect(screen.getByTestId("keys-pay-out-to").textContent).toBe(
+      "Your Stripe keys take the payments of LLC two trust only.",
+    ));
+  });
+
+  it("asks nothing with one trust account, or on the test partner, and only an admin changes it", async () => {
+    server({ ...OWN, banks: [{ id: "b1", name: "LLC one trust" }], pays_out_to: "b1" });
+    render(<PaymentKeysCard />);
+    await screen.findByTestId("payment-keys");
+    expect(screen.queryByTestId("keys-pay-out-to")).toBeNull();
+    cleanup();
+    server({ ...NONE, banks: [{ id: "b1", name: "One" }, { id: "b2", name: "Two" }] });
+    render(<PaymentKeysCard />);
+    await screen.findByTestId("payment-keys");
+    expect(screen.queryByTestId("keys-pay-out-to")).toBeNull();
+    cleanup();
+    server({ ...OWN, may_change: false, banks: [{ id: "b1", name: "One" }, { id: "b2", name: "Two" }], pays_out_to: "b1" });
+    render(<PaymentKeysCard />);
+    expect((await screen.findByTestId("keys-pay-out-to")).textContent).toBe("Your Stripe keys take the payments of One only.");
+    expect(screen.queryByLabelText("Stripe pays out to")).toBeNull();
+  });
 });

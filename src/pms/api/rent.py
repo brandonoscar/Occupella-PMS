@@ -105,7 +105,8 @@ def lease_memo(conn: psycopg.Connection[Any], lease_id: UUID) -> str:
 
 
 # What lease l owes: its rent and fees, less its credits, less what payments matched, plus
-# what bounced back.
+# what bounced back, plus what the company gave back as prepaid rent of a lease end's credit of a
+# fee it keeps (trust_lease_owed; migration 20261116000220).
 OWED = """
 coalesce((SELECT sum(CASE WHEN c.kind = 'credit' THEN -c.amount ELSE c.amount END)
           FROM trust_charges AS c WHERE c.lease_id = l.id), 0)
@@ -113,6 +114,8 @@ coalesce((SELECT sum(CASE WHEN c.kind = 'credit' THEN -c.amount ELSE c.amount EN
             JOIN trust_charges AS x ON x.id = p.charge_id WHERE x.lease_id = l.id), 0)
 + coalesce((SELECT sum(r.amount) FROM trust_payment_reversals AS r
             JOIN trust_charges AS x ON x.id = r.charge_id WHERE x.lease_id = l.id), 0)
++ coalesce((SELECT sum(g.amount) FROM trust_company_fee_givebacks AS g
+            WHERE g.lease_id = l.id), 0)
 """
 
 
@@ -1086,6 +1089,280 @@ def returned_as_it_was(
     )
 
 
+# --- part of a payment given back: a refund, or a return of part of it (migration 20261116000100)
+#
+# A refund (src/pms/api/refunds.py), or a dispute for part of a payment online (P-167), gives back
+# part of a payment (or all that is left of it) through the cash of the trust bank account that
+# received it: first the prepaid rent it held, as far as the tenant's prepaid account still holds
+# it; then what it paid of the lease's charges, the charges staff chose first, then the most
+# recent first, each from the account it went to (an owner's, or the company's fee account for a
+# fee the company keeps), its matches reversed so the charges are owed again; then the prepaid
+# rent of it used since (its "prepaid rent used" matches reversed, the money back into the prepaid
+# account first). Each posting carries the payment's key (`payment_key`), so what was given back
+# before counts.
+
+
+class CannotTakeBack(Exception):
+    """The books hold less of the payment than asked: `left` is what they can give back."""
+
+    def __init__(self, left: Decimal) -> None:
+        super().__init__(f"only {cents(left)} of the payment can be given back")
+        self.left = left
+
+    @property
+    def words(self) -> str:
+        """As staff read it: what the books hold of the payment, and where the rest went (its
+        prepaid rent given back at move-out, or used elsewhere; docs/edge-cases.md P-181)."""
+        return (
+            f"the books hold ${self.left:,.2f} of this payment to give back: the rest of its"
+            " prepaid rent was used elsewhere since"
+        )
+
+
+@dataclass
+class TakeBackPlan:
+    # What the main posting moves to cash: (from, to the cash it came from, amount, the matches of
+    # `transfer` it reverses as (charge, part)), each with the payment's transfer (or None).
+    moves: list[tuple[str, str, Decimal, str | None, list[tuple[UUID, Decimal]]]]
+    # What comes back into the prepaid account first, from what prepaid rent used paid:
+    # (from, the prepaid account, amount, the "prepaid rent used" transfer, its matches reversed).
+    back: list[tuple[str, str, Decimal, str, list[tuple[UUID, Decimal]]]]
+
+    def takes(self) -> dict[str, Decimal]:
+        """What it takes from each account, both postings."""
+        found: dict[str, Decimal] = {}
+        for frm, _, amount, _, _ in [*self.back, *self.moves]:
+            found[frm] = found.get(frm, ZERO) + amount
+        for _, to, amount, _, _ in self.back:
+            found[to] = found.get(to, ZERO) - amount
+        return found
+
+
+PAYMENT_TRANSFERS = """
+SELECT t.id, t.from_account_id, t.to_account_id, t.amount, a.kind
+FROM pgledger_transfers AS t
+JOIN trust_ledger_accounts AS a ON a.ledger_account_id = t.to_account_id
+WHERE a.pmc_id = %s AND t.metadata ->> 'key' = %s AND t.metadata ->> 'kind' = 'tenant payment'
+ORDER BY t.created_at, t.id
+"""
+# What earlier postings gave back of a payment to cash (each names it by `payment_key`): its
+# whole, and of it from its prepaid rent.
+GIVEN_BACK = """
+SELECT coalesce(sum(t.amount), 0),
+       coalesce(sum(t.amount) FILTER (WHERE t.from_account_id = ANY(%(prepaid)s)), 0)
+FROM pgledger_transfers AS t
+JOIN trust_ledger_accounts AS c ON c.ledger_account_id = t.to_account_id AND c.kind = 'bank_cash'
+WHERE t.metadata ->> 'payment_key' = %(key)s
+"""
+# What is left of each match of transfers to their charges, the most recent charge first.
+MATCHES_LEFT = """
+SELECT cp.transfer_id, cp.charge_id,
+       cp.amount - coalesce((SELECT sum(r.amount) FROM trust_payment_reversals AS r
+                             WHERE r.charge_id = cp.charge_id
+                               AND r.transfer_id = cp.transfer_id), 0)
+FROM trust_charge_payments AS cp
+JOIN trust_charges AS c ON c.id = cp.charge_id
+JOIN pgledger_transfers AS t ON t.id = cp.transfer_id
+WHERE cp.transfer_id = ANY(%s)
+ORDER BY c.due_on DESC, c.created_at DESC, c.id::text DESC, t.created_at DESC, t.id DESC
+"""
+# The prepaid rent used from the payment's prepaid account, the most recent first.
+USED = """
+SELECT t.id, t.to_account_id FROM pgledger_transfers AS t
+WHERE t.from_account_id = ANY(%s) AND t.metadata ->> 'kind' = 'prepaid rent used'
+ORDER BY t.created_at DESC, t.id DESC
+"""
+
+
+def given_back(conn: psycopg.Connection[Any], pmc_id: UUID, payment_key: str) -> Decimal:
+    """What postings gave back of a payment so far (refunds and part returns)."""
+    prepaid = [
+        str(r[2])
+        for r in conn.execute(PAYMENT_TRANSFERS, (pmc_id, payment_key))
+        if r[4] == "prepaid_rent"
+    ]
+    found = conn.execute(GIVEN_BACK, {"prepaid": prepaid, "key": payment_key}).fetchone()
+    assert found is not None
+    return Decimal(found[0])
+
+
+def plan_take_back(
+    conn: psycopg.Connection[Any],
+    pmc_id: UUID,
+    payment_key: str,
+    amount: Decimal,
+    chosen: list[UUID] | None = None,
+) -> TakeBackPlan:
+    """How `amount` of a payment comes back out of the books (above); CannotTakeBack when they
+    hold less of it than that."""
+    rows = conn.execute(PAYMENT_TRANSFERS, (pmc_id, payment_key)).fetchall()
+    prepaid = [row for row in rows if row[4] == "prepaid_rent"]
+    accounts = [str(row[2]) for row in prepaid]
+    found = conn.execute(GIVEN_BACK, {"prepaid": accounts, "key": payment_key}).fetchone()
+    assert found is not None
+    # What of the payment's prepaid rent is still to give back, and what its account holds.
+    still = sum((Decimal(row[3]) for row in prepaid), ZERO) - Decimal(found[1])
+    held = balances(conn, accounts)
+    left = amount
+    moves: list[tuple[str, str, Decimal, str | None, list[tuple[UUID, Decimal]]]] = []
+    for _, frm, to, _, _ in prepaid:
+        part = min(left, still, held.get(str(to), ZERO))
+        if part > 0:
+            moves.append((str(to), str(frm), part, None, []))
+            left, still = left - part, still - part
+    # What the payment paid of each charge, those staff chose first in their order.
+    paying = {str(row[0]): row for row in rows if row[4] != "prepaid_rent"}
+    matched = [
+        (str(t), c, Decimal(open_))
+        for t, c, open_ in conn.execute(MATCHES_LEFT, (list(paying),)).fetchall()
+        if Decimal(open_) > 0
+    ]
+    picked = chosen or []
+    matched.sort(key=lambda m: picked.index(m[1]) if m[1] in picked else len(picked))
+    taken: dict[str, list[tuple[UUID, Decimal]]] = {}
+    for transfer, charge, open_ in matched:
+        part = min(left, open_)
+        if part > 0:
+            taken.setdefault(transfer, []).append((charge, part))
+            left -= part
+    for transfer, pieces in taken.items():
+        _, frm, to, _, _ = paying[transfer]
+        total = sum((p for _, p in pieces), ZERO)
+        moves.append((str(to), str(frm), total, transfer, pieces))
+    # The prepaid rent of it used since: back into the prepaid account from where it went.
+    back: list[tuple[str, str, Decimal, str, list[tuple[UUID, Decimal]]]] = []
+    if left > 0 and still > 0:
+        used = conn.execute(USED, (accounts,)).fetchall()
+        targets = dict((str(u), str(to)) for u, to in used)
+        for transfer, charge, open_ in conn.execute(MATCHES_LEFT, (list(targets),)).fetchall():
+            part = min(left, still, Decimal(open_))
+            if part > 0:
+                back.append(
+                    (targets[str(transfer)], accounts[0], part, str(transfer), [(charge, part)])
+                )
+                left, still = left - part, still - part
+        given = sum((b[2] for b in back), ZERO)
+        if given > 0:
+            moves.insert(0, (accounts[0], str(prepaid[0][1]), given, None, []))
+    if left > 0:
+        raise CannotTakeBack(amount - left)
+    return TakeBackPlan(moves, back)
+
+
+def take_back(
+    conn: psycopg.Connection[Any],
+    pmc_id: UUID,
+    payment_key: str,
+    amount: Decimal,
+    on: date,
+    key: str,
+    kind: str,
+    memo: str,
+    chosen: list[UUID] | None = None,
+    cover: str | None = None,
+) -> list[str] | None:
+    """`amount` of a payment given back under `key` (a refund's, or a return's), as planned
+    (plan_take_back), dated `on`; None when that key is in the books already. An owner's account
+    it would take below zero is refused in words saying how much (409), unless `cover` names the
+    request key the company covers it under (trust_cover_take_back): then the company's own money
+    goes into it first, exactly what it is short."""
+    if conn.execute(
+        "SELECT 1 FROM pgledger_transfers WHERE metadata ->> 'key' = %s LIMIT 1", (key,)
+    ).fetchone():
+        return None
+    plan = plan_take_back(conn, pmc_id, payment_key, amount, chosen)
+    first = conn.execute(PAYMENT_TRANSFERS, (pmc_id, payment_key)).fetchone()
+    assert first is not None  # it was planned from them
+    lease_id = conn.execute(
+        "SELECT metadata ->> 'lease_id' FROM pgledger_transfers WHERE id = %s", (first[0],)
+    ).fetchone()
+    assert lease_id is not None
+    owners = {
+        str(account): Decimal(balance)
+        for account, balance in conn.execute(
+            "SELECT a.ledger_account_id, l.balance FROM trust_ledger_accounts AS a"
+            " JOIN pgledger_accounts AS l ON l.id = a.ledger_account_id"
+            " WHERE a.ledger_account_id = ANY(%s) AND a.kind = 'owner_property'",
+            (list(plan.takes()),),
+        ).fetchall()
+    }
+    needs = {account: need for account, need in plan.takes().items() if account in owners}
+    short = sum((max(need - owners[account], ZERO) for account, need in needs.items()), ZERO)
+    if short > 0 and cover is None:
+        raise HTTPException(409, short_words(short))
+    if short > 0:
+        conn.execute(
+            "SELECT trust_cover_take_back(%s, %s, %s, %s, %s::numeric[], %s, %s)",
+            (pmc_id, first[0], key, list(needs), list(needs.values()), cover, at(on)),
+        )
+    metadata = {
+        "lease_id": lease_id[0],
+        "payment_key": payment_key,
+        "reference": None,
+        "memo": f"{memo} – {lease_memo(conn, UUID(lease_id[0]))}",
+    }
+    if plan.back:
+        back_key = f"{key}/prepaid"
+        posted = post(
+            conn,
+            pmc_id,
+            back_key,
+            [(frm, to, part) for frm, to, part, _, _ in plan.back],
+            on,
+            {"key": back_key, "kind": "prepaid rent given back", "back_of": kind, **metadata},
+        )
+        assert posted is not None  # its key goes with the main one's, checked above
+        for (_, _, _, used, pieces), reversal in zip(plan.back, posted, strict=True):
+            reverse(conn, pmc_id, used, reversal, pieces)
+    posted = post(
+        conn,
+        pmc_id,
+        key,
+        [(frm, to, part) for frm, to, part, _, _ in plan.moves],
+        on,
+        {"key": key, "kind": kind, **metadata},
+    )
+    assert posted is not None  # the key wasn't in the books, checked above
+    for (_, _, _, transfer, pieces), reversal in zip(plan.moves, posted, strict=True):
+        if transfer is not None:
+            reverse(conn, pmc_id, transfer, reversal, pieces)
+    return posted
+
+
+def refundable(conn: psycopg.Connection[Any], payment_id: UUID) -> Refundable | None:
+    from pms.api import refunds  # it reads this module
+
+    return refunds.refundable(conn, payment_id)
+
+
+def owners_short(conn: psycopg.Connection[Any], takes: dict[str, Decimal]) -> Decimal:
+    """What the owners' accounts among `takes` (a plan's) would be short together of it."""
+    held = balances(conn, list(takes))
+    owners = {
+        a
+        for (a,) in conn.execute(
+            "SELECT ledger_account_id FROM trust_ledger_accounts"
+            " WHERE ledger_account_id = ANY(%s) AND kind = 'owner_property'",
+            (list(takes),),
+        ).fetchall()
+    }
+    return sum((max(n - held.get(a, ZERO), ZERO) for a, n in takes.items() if a in owners), ZERO)
+
+
+def reverse(
+    conn: psycopg.Connection[Any],
+    pmc_id: UUID,
+    transfer: str,
+    reversal: str,
+    pieces: list[tuple[UUID, Decimal]],
+) -> None:
+    for charge, part in pieces:
+        conn.execute(
+            "SELECT trust_reverse_payment(%s, %s, %s, %s, %s)",
+            (pmc_id, charge, transfer, reversal, part),
+        )
+
+
 def record_deposit(
     conn: psycopg.Connection[Any],
     pmc_id: UUID,
@@ -1169,6 +1446,25 @@ class Paid(BaseModel):
     # On a lease's own page, for a payment not bounced: what its owners' accounts would be short
     # if it bounced now, which the company covers from its own money if staff say (M-060).
     short_by: str | None = None
+    # A payment online, on a lease's own page: what is left to refund of it, and its refunds
+    # (src/pms/api/refunds.py).
+    refund: Refundable | None = None
+
+
+class RefundLine(BaseModel):
+    id: UUID
+    amount: str
+    status: Literal["pending", "succeeded", "failed"]
+    # Whether it is in the books: they move only once the partner says it succeeded.
+    booked: bool
+    asked_on: date
+
+
+class Refundable(BaseModel):
+    payment_id: UUID
+    # What is left to refund: none once all of it came back or was refunded.
+    left: str
+    refunds: list[RefundLine]
 
 
 # A deposit's kind (migration 0092): each held in its own account.
@@ -1468,6 +1764,10 @@ SELECT p.lease_id, p.first_id, p.received_at, p.amount, p.reference, p.method,
        -- (migration 20261115000100), which the company may cover.
        CASE WHEN %(lease)s::uuid IS NOT NULL THEN
            (SELECT coalesce(sum(s.short), 0) FROM trust_return_shortfall(%(pmc)s, p.first_id) AS s)
+       END,
+       -- A payment online's own id, on one lease's page: it may be refunded.
+       CASE WHEN %(lease)s::uuid IS NOT NULL THEN
+           (SELECT o.id FROM trust_online_payments AS o WHERE 'payment/' || o.id::text = p.key)
        END
 FROM (SELECT t.metadata ->> 'key' AS key,
              (t.metadata ->> 'lease_id')::uuid AS lease_id,
@@ -1561,6 +1861,7 @@ def built(
         note,
         files,
         short,
+        online_id,
     ) in conn.execute(PAYMENTS, names).fetchall():
         payments.setdefault(lease, []).append(
             Paid(
@@ -1573,6 +1874,7 @@ def built(
                 note=note,
                 attachments=list(files),
                 short_by=cents(short) if short and not bounced else None,
+                refund=None if online_id is None else refundable(conn, online_id),
             )
         )
     charges: dict[UUID, list[OpenCharge]] = {}
@@ -1725,6 +2027,9 @@ def run_rent(session: Staff, conn: Conn, run: RunRent) -> RentRunDone:
     # The company's partner now and the account it acts for, asked before the run takes a lock:
     # autopays saved at another account stop before any payment starts, as each night (P-065).
     partners = outbox.PARTNER.get()
+    by_bank = (
+        None if partners is None else autopay_homes.partners_now(conn, partners, session.pmc_id)
+    )
     chosen = None if partners is None else partners.for_pmc(conn, session.pmc_id)
     account = autopay_homes.account_of(chosen)
     # Fixed-term leases that ran out with no renewal go month to month first, as each night.
@@ -1759,6 +2064,7 @@ def run_rent(session: Staff, conn: Conn, run: RunRent) -> RentRunDone:
         today(conn, session.pmc_id),
         outbox.SENDING.get(),
         outbox.PUBLIC_URL.get(),
+        by_bank,
     )
     started = autopay.start_due(
         conn,
@@ -1767,6 +2073,7 @@ def run_rent(session: Staff, conn: Conn, run: RunRent) -> RentRunDone:
         None if partners is None else partners.name_for(conn, session.pmc_id),
         outbox.SENDING.get(),
         outbox.PUBLIC_URL.get(),
+        by_bank=None if by_bank is None else autopay_homes.names_of(by_bank),
     )
     written = (
         notices.write_scheduled(
@@ -2706,4 +3013,114 @@ def waive(session: Staff, conn: Conn, charge_id: UUID, waive: Waive) -> Waived:
     )
     return Waived(
         credit_id=credit[0], charge_id=charge_id, amount=cents(waive.amount), open=cents(left)
+    )
+
+
+# --- fees the company gives back (migration 20261116000220, docs/edge-cases.md M-153) -----------
+
+
+class FeesBack(BaseModel):
+    # What the company owes back of the fees it keeps that the lease's end credited after they
+    # were paid in full: the days after its end, given back as the tenant's prepaid rent.
+    owed: str
+    # What the company's fee accounts they were paid into hold toward it, and what the company
+    # must deposit of its own money first, its fees there taken out of trust already.
+    held: str
+    short: str
+    # What this request deposited of the company's own money (a POST only).
+    deposited: str = "0.00"
+
+
+# Each fee account a lease's fees owed back were paid into: what is owed back from it and what
+# it holds.
+FEES_BACK = """
+SELECT o.fee_account, sum(o.amount), l.balance
+FROM trust_company_fees_owed_back(%s, %s) AS o
+JOIN pgledger_accounts AS l ON l.id = o.fee_account
+GROUP BY o.fee_account, l.balance
+ORDER BY o.fee_account
+"""
+
+
+def fees_back(conn: psycopg.Connection[Any], pmc_id: UUID, lease_id: UUID) -> FeesBack:
+    rows = [
+        (str(a), Decimal(owed), Decimal(held))
+        for a, owed, held in conn.execute(FEES_BACK, (pmc_id, lease_id)).fetchall()
+    ]
+    return FeesBack(
+        owed=cents(sum((owed for _, owed, _ in rows), ZERO)),
+        held=cents(sum((min(owed, held) for _, owed, held in rows), ZERO)),
+        short=cents(sum((max(owed - held, ZERO) for _, owed, held in rows), ZERO)),
+    )
+
+
+@router.get("/leases/{lease_id}/company-fees-back")
+def company_fees_back(session: Staff, conn: Conn, lease_id: UUID) -> FeesBack:
+    """What the company owes back of the fees it keeps that the lease's end credited once they
+    were paid, and whether its fee accounts hold it. The end gives it back by itself when they
+    do; what waits is given back here."""
+    lease_of(conn, session.pmc_id, lease_id)
+    return fees_back(conn, session.pmc_id, lease_id)
+
+
+class GiveBack(BaseModel):
+    request_id: UUID
+
+
+@router.post("/leases/{lease_id}/company-fees-back", status_code=201)
+def give_back_company_fees(session: Staff, conn: Conn, lease_id: UUID, body: GiveBack) -> FeesBack:
+    """Gives back what the company owes of the fees it keeps that the lease's end credited, as
+    the tenant's prepaid rent. Where its fee account no longer holds it (its fees were taken out
+    of trust), the company's own deposit of what is short goes in first, never more. The same
+    request id again deposits nothing more."""
+    lock_lease(conn, lease_id)
+    lease_of(conn, session.pmc_id, lease_id)
+    key = f"fees back/{body.request_id}"
+    day = today(conn, session.pmc_id)
+    short = [
+        (str(account), owed - Decimal(held))
+        for account, owed, held in conn.execute(FEES_BACK, (session.pmc_id, lease_id)).fetchall()
+        if owed > held
+    ]
+    metadata = {
+        "key": key,
+        "kind": "company cover",
+        "lease_id": str(lease_id),
+        "memo": "The company's deposit to give back fees it keeps",
+    }
+    try:
+        if short:
+            bank = {
+                account: UUID(str(b))
+                for account, b in conn.execute(
+                    "SELECT ledger_account_id, bank_account_id FROM trust_ledger_accounts"
+                    " WHERE ledger_account_id = ANY(%s)",
+                    ([account for account, _ in short],),
+                ).fetchall()
+            }
+            # A retry finds its key used: what it deposited stands, and nothing more goes in.
+            post(
+                conn,
+                session.pmc_id,
+                key,
+                [(cash_of(conn, bank[account]), account, amount) for account, amount in short],
+                day,
+                metadata,
+            )
+        with conn.transaction():
+            conn.execute(
+                "SELECT trust_give_back_company_fees(%s, %s, %s)",
+                (session.pmc_id, lease_id, at(day)),
+            )
+    except psycopg.errors.CheckViolation as refused:  # a closed period, say
+        raise HTTPException(409, refusal(refused)) from None
+    deposited = conn.execute(
+        "SELECT coalesce(sum(t.amount), 0) FROM pgledger_transfers AS t"
+        " JOIN trust_ledger_accounts AS a ON a.ledger_account_id = t.to_account_id"
+        " WHERE a.pmc_id = %s AND t.metadata ->> 'key' = %s",
+        (session.pmc_id, key),
+    ).fetchone()
+    assert deposited is not None
+    return fees_back(conn, session.pmc_id, lease_id).model_copy(
+        update={"deposited": cents(Decimal(deposited[0]))}
     )

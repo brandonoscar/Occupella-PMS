@@ -32,8 +32,10 @@ import {
 import type { LeaseDetail, LeasePerson } from "../rentals";
 import { LEASE_STATUS, PORTAL, rentLabel, termLabel } from "../rentals";
 import { AssistanceCard } from "./AssistanceCard";
+import { CompanyFeesBackCard } from "./CompanyFeesBackCard";
 import { LeaseAutopayCard } from "./AutopayCards";
 import { TaxCreditLeaseCard } from "./TaxCreditCards";
+import { DepositTermsCard } from "./CommercialCards";
 import { FilesCard } from "./FilesCard";
 import { NoticesCard } from "./NoticesCard";
 import { InsuranceForms } from "./InsuranceForms";
@@ -236,7 +238,7 @@ export function LeasePage({ me, id }: { me: Me; id: string }) {
       <div>
         <Tabs label="Lease" tabs={TABS} value={tab} onChange={setTab} />
         {tab === "summary" && <Summary lease={lease} record={record} recordDeposit={() => setPanel("deposit")}
-          recordOwnerHeld={() => setPanel("owner-held")} />}
+          recordOwnerHeld={() => setPanel("owner-held")} refresh={refresh} />}
         {tab === "ledger" && <LedgerTab lease={lease} runs={runs} record={record} />}
         {tab === "tenants" && (
           <div className="flex flex-col gap-6">
@@ -284,8 +286,8 @@ export function LeasePage({ me, id }: { me: Me; id: string }) {
 // Summary: the term and rent (and its changes), what is held for the tenants, what is still
 // open, the monthly charges (each stopped from its ⋯ menu), housing assistance and renters
 // insurance.
-function Summary({ lease, record, recordDeposit, recordOwnerHeld }: {
-  lease: LeaseDetail; record: Recorder; recordDeposit: () => void; recordOwnerHeld: () => void;
+function Summary({ lease, record, recordDeposit, recordOwnerHeld, refresh }: {
+  lease: LeaseDetail; record: Recorder; recordDeposit: () => void; recordOwnerHeld: () => void; refresh: () => void;
 }) {
   const deposit = lease.tenants.reduce((sum, t) => sum + Number(t.deposit), 0).toFixed(2);
   const prepaid = lease.tenants.reduce((sum, t) => sum + Number(t.prepaid), 0).toFixed(2);
@@ -313,6 +315,7 @@ function Summary({ lease, record, recordDeposit, recordOwnerHeld }: {
           )}
         </Card>
       )}
+      <CompanyFeesBackCard leaseId={lease.id} version={lease} record={record} />
       {(lease.owner_held ?? []).length > 0 && (
         <Card title="Held by the owner">
           <p className="text-sm text-ink-muted">Never in trust: the owner holds it and returns it at move-out.</p>
@@ -362,6 +365,7 @@ function Summary({ lease, record, recordDeposit, recordOwnerHeld }: {
       <LeaseAutopayCard leaseId={lease.id} />
       <AssistanceCard leaseId={lease.id} unit={lease.unit} />
       <TaxCreditLeaseCard leaseId={lease.id} />
+      {lease.deposit_terms && <DepositTermsCard leaseId={lease.id} terms={lease.deposit_terms} refresh={refresh} />}
       <Card title="Renters insurance">
         {lease.renters_insurance ? (
           <p className="flex flex-wrap items-center gap-2 text-base" data-testid="renters-insurance">

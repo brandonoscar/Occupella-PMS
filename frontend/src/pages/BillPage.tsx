@@ -12,11 +12,14 @@ import { SidePanel } from "../components/SidePanel";
 import { Wide } from "../components/Wide";
 import { latest } from "../latest";
 import { money, usDate } from "../money";
-import type { BillEmail, BillPageData } from "../payables";
+import type { BillEmail, BillPageData, BillPayment } from "../payables";
 import { billBadge, emailNote, holdLine, markupLabel, paymentHow } from "../payables";
 import type { Portfolio } from "../setup";
 import { ApprovalForm, DeclineForm, ExpenseAccountForm, PayForm, VoidForm } from "./BillForms";
 import { FilesCard } from "./FilesCard";
+import { sentStory } from "../payouts";
+import type { Payout } from "./PayoutsSent";
+import { PayoutPanel, SentBadge, payoutActions } from "./PayoutsSent";
 import { GoLink } from "./NeedsAttention";
 import { STAFF_NAV } from "./staffNav";
 import type { Recorder } from "./useRecord";
@@ -43,6 +46,8 @@ export function BillPage({ me, id }: { me: Me; id: string }) {
   const [books, setBooks] = useState<Portfolio | null>(null);
   const [error, setError] = useState("");
   const [step, setStep] = useState<Step | null>(null);
+  // A payment the bank returned, or whose check is voided (P-116, P-121).
+  const [acting, setActing] = useState<{ payment: BillPayment; step: "returned" | "void" } | null>(null);
   const [runs, setRuns] = useState(0);
   const { said, error: refused, record } = useRecord(() => setRuns((n) => n + 1));
   const { ask, prompt } = useConfirm();
@@ -59,7 +64,10 @@ export function BillPage({ me, id }: { me: Me; id: string }) {
 
   const recordThenClose: Recorder = async (path, body, done) => {
     const recorded = await record(path, body, done);
-    if (recorded) setStep(null);
+    if (recorded) {
+      setStep(null);
+      setActing(null);
+    }
     return recorded;
   };
 
@@ -121,7 +129,7 @@ export function BillPage({ me, id }: { me: Me; id: string }) {
         <p className="text-sm text-ink-subtle">{askOwner.owner} was asked for it today; you can ask again tomorrow.</p>
       )}
       <Said>{said}</Said>
-      {step === null && <Notice tone="error">{refused}</Notice>}
+      {step === null && acting === null && <Notice tone="error">{refused}</Notice>}
       <Card title="Summary">
         <dl className="grid grid-cols-2 gap-x-6 gap-y-2 text-base md:grid-cols-3" aria-label="Summary">
           <Item label="Owner">{bill.owner}</Item>
@@ -208,6 +216,8 @@ export function BillPage({ me, id }: { me: Me; id: string }) {
                   <th className="text-right">Amount</th>
                   <th className="text-left">How</th>
                   <th className="text-left">Bank statement</th>
+                  <th className="text-left">Status</th>
+                  <th><span className="sr-only">Actions</span></th>
                 </tr>
               </thead>
               <tbody>
@@ -215,8 +225,20 @@ export function BillPage({ me, id }: { me: Me; id: string }) {
                   <tr key={payment.transfer_id}>
                     <td>{usDate(payment.on)}</td>
                     <td className="text-right">{money(payment.amount)}</td>
-                    <td>{paymentHow(payment)}</td>
+                    <td>
+                      {paymentHow(payment)}
+                      {sentStory({ came_back: payment.came_back ?? null, voided_checks: payment.voided_checks ?? [] }).map((line) => (
+                        <span key={line} className="block text-sm text-ink-muted">{line}</span>
+                      ))}
+                    </td>
                     <td>{payment.cleared_on ? `Cleared ${usDate(payment.cleared_on)}` : <span className="text-ink-subtle">Not on a statement yet</span>}</td>
+                    <td><SentBadge status={payment.came_back ? (payment.came_back.cause === "bank return" ? "returned" : "void") : "paid"} /></td>
+                    <td className="text-right">
+                      {payoutActions(billPayout(bill, payment), (to) => setActing({ payment, step: to })).length > 0 && (
+                        <RowMenu label={`payment of ${money(payment.amount)} on ${usDate(payment.on)}`}
+                          actions={payoutActions(billPayout(bill, payment), (to) => setActing({ payment, step: to }))} />
+                      )}
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -254,9 +276,28 @@ export function BillPage({ me, id }: { me: Me; id: string }) {
           <Notice tone="error">{refused}</Notice>
         </SidePanel>
       )}
+      {acting && (
+        <PayoutPanel payout={billPayout(bill, acting.payment)} step={acting.step} record={recordThenClose}
+          refused={refused} onClose={() => setActing(null)} />
+      )}
       {prompt}
     </Shell>
   );
+}
+
+// A bill's payment as the payout actions take it.
+function billPayout(bill: BillPageData["bill"], payment: BillPayment): Payout {
+  return {
+    kind: "bill",
+    transfer_id: payment.transfer_id,
+    paid_on: payment.on,
+    amount: payment.amount,
+    method: payment.method,
+    check_number: payment.check_number,
+    payee: bill.vendor,
+    detail: `Bill ${bill.reference}`,
+    came_back: payment.came_back ?? null,
+  };
 }
 
 // An email to the bill's owner: what, to whom, when it was written and whether (and when) it went.

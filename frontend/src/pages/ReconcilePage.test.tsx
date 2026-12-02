@@ -122,11 +122,21 @@ function server(
       return new Response(JSON.stringify(body), { status: 200 });
     }
     if (path in refuse) return new Response(JSON.stringify({ detail: refuse[path] }), { status: 409 });
+    if (path === "/api/reconcile/statements/preview") {
+      return new Response(JSON.stringify(answers[path] ?? PREVIEW), { status: 200 });
+    }
     return new Response(JSON.stringify(answers[path] ?? {}), { status: 201 });
   });
   vi.stubGlobal("fetch", fetch);
   return fetch;
 }
+
+// What a statement's file would bring in, before it goes in (P-130).
+const PREVIEW = {
+  first_day: "2026-02-01", last_day: "2026-02-28", lines: 1, opening_balance: "4075.00",
+  closing_balance: "4070.00", money_in: "0.00", money_out: "-5.00", follows: "2026-01-31",
+  in_order: true, imported_already: false,
+};
 
 const posted = (fetch: ReturnType<typeof server>) =>
   fetch.mock.calls
@@ -150,7 +160,7 @@ describe("ReconcilePage", () => {
     expect(await screen.findByText("No money moved in these days.")).toBeTruthy();
     await open("Statements");
     const statements = await screen.findByRole("table", { name: "Statements" });
-    expect(cells(statements)).toEqual([["01/01/2026 to 01/31/2026", "$0.00", "$4,075.00", "5", "CSV"]]);
+    expect(cells(statements)).toEqual([["01/01/2026 to 01/31/2026", "$0.00", "$4,075.00", "5", "CSV", ""]]);
     await open("Reconciliations");
     const shown = screen.getByRole("table", { name: "Figures" });
     expect(shown.textContent).toContain("bank balance (statements)$4,075.00");
@@ -178,6 +188,57 @@ describe("ReconcilePage", () => {
     expect(screen.getByText("Lines the books lack come to $65.00: record them and match them first.")).toBeTruthy();
   });
 
+  it("removes the latest statement, imported by mistake, naming why after asking", async () => {
+    const removable = [{ ...BANKS[0]!, statements: [{ ...BANKS[0]!.statements[0]!, removable: true }] }, BANKS[1]!];
+    const fetch = server(SHEET, { "/api/reconcile/statements/s1/remove": { id: "s1", first_day: "2026-01-01", last_day: "2026-01-31" } }, {}, removable);
+    render(<ReconcilePage me={ME} id="b1" />);
+    await open("Statements");
+    fireEvent.click(await screen.findByRole("button", { name: "Actions for statement 01/01/2026 to 01/31/2026" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Remove" }));
+    const panel = screen.getByRole("dialog", { name: "Remove statement" });
+    fireEvent.change(within(panel).getByLabelText("Why"), { target: { value: "Another account's file" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "Remove statement" }));
+    const asking = await screen.findByRole("alertdialog");
+    expect(asking.textContent).toContain("Remove the statement of 01/01/2026 to 01/31/2026, 5 lines closing at $4,075.00?");
+    expect(posted(fetch)).toEqual([]);
+    fireEvent.click(within(asking).getByRole("button", { name: "Remove" }));
+    expect(await screen.findByText("Removed the statement of 01/01/2026 to 01/31/2026. Import the right file next.")).toBeTruthy();
+    expect(posted(fetch)).toEqual([["/api/reconcile/statements/s1/remove", { reason: "Another account's file" }]]);
+  });
+
+  it("keeps a refused removal's panel open with why, and a statement that can't go is not offered", async () => {
+    const removable = [{ ...BANKS[0]!, statements: [{ ...BANKS[0]!.statements[0]!, removable: true }] }, BANKS[1]!];
+    server(SHEET, {}, { "/api/reconcile/statements/s1/remove": "undo its matches first" }, removable);
+    render(<ReconcilePage me={ME} id="b1" />);
+    await open("Statements");
+    fireEvent.click(await screen.findByRole("button", { name: "Actions for statement 01/01/2026 to 01/31/2026" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Remove" }));
+    const panel = screen.getByRole("dialog", { name: "Remove statement" });
+    fireEvent.change(within(panel).getByLabelText("Why"), { target: { value: "Wrong" } });
+    fireEvent.click(within(panel).getByRole("button", { name: "Remove statement" }));
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Remove" }));
+    expect((await within(panel).findByRole("alert")).textContent).toBe("undo its matches first");
+    cleanup();
+    server();
+    render(<ReconcilePage me={ME} id="b1" />);
+    await open("Statements");
+    await screen.findByRole("table", { name: "Statements" });
+    expect(screen.queryByRole("button", { name: /Actions for statement/ })).toBeNull();
+  });
+
+  it("says why a file can't be read before anything is asked", async () => {
+    const fetch = server(SHEET, {}, { "/api/reconcile/statements/preview": "a line's amount doesn't read" });
+    render(<ReconcilePage me={ME} id="b1" />);
+    await open("Statements");
+    const file = new File(["Date,Amount\n2026-02-03,x\n"], "february.csv", { type: "text/csv" });
+    fireEvent.change(screen.getByLabelText("Statement file (CSV or OFX)"), { target: { files: [file] } });
+    await screen.findByText(/Ready: february.csv./);
+    fireEvent.click(screen.getByRole("button", { name: "Import statement" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("a line's amount doesn't read");
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(posted(fetch).map(([path]) => path)).toEqual(["/api/reconcile/statements/preview"]);
+  });
+
   it("imports a statement file with its days and balances", async () => {
     const fetch = server(SHEET, { "/api/reconcile/statements": { lines: 2, first_day: "2026-02-01", last_day: "2026-02-28" } });
     render(<ReconcilePage me={ME} id="b1" />);
@@ -194,16 +255,23 @@ describe("ReconcilePage", () => {
     fireEvent.change(screen.getByLabelText("Closing balance"), { target: { value: "4070.00" } });
     fireEvent.click(importing);
 
+    // Asked first: the file's days, lines and balances, and nothing comes in until confirmed.
+    const asking = await screen.findByRole("alertdialog");
+    expect(asking.textContent).toContain(
+      "Import 1 line, 02/01/2026 to 02/28/2026: opens at $4,075.00, $0.00 in, ($5.00) out, closes at $4,070.00?",
+    );
+    const sent = {
+      bank_account_id: "b1", format: "csv", content: "Date,Amount\n2026-02-03,-5.00\n",
+      first_day: "2026-02-01", last_day: "2026-02-28", opening_balance: null,
+      closing_balance: "4070.00",
+    };
+    expect(posted(fetch)).toEqual([["/api/reconcile/statements/preview", sent]]);
+    fireEvent.click(within(asking).getByRole("button", { name: "Import" }));
+
     expect(await screen.findByText("Imported 2 lines, 02/01/2026 to 02/28/2026.")).toBeTruthy();
     expect(posted(fetch)).toEqual([
-      [
-        "/api/reconcile/statements",
-        {
-          bank_account_id: "b1", format: "csv", content: "Date,Amount\n2026-02-03,-5.00\n",
-          first_day: "2026-02-01", last_day: "2026-02-28", opening_balance: null,
-          closing_balance: "4070.00",
-        },
-      ],
+      ["/api/reconcile/statements/preview", sent],
+      ["/api/reconcile/statements", sent],
     ]);
   });
 
@@ -322,6 +390,32 @@ describe("ReconcilePage", () => {
     expect(await screen.findByText("Approved through 01/31/2026; the account is closed through it.")).toBeTruthy();
     expect(screen.getByRole("tab", { name: "Reconciliations" }).getAttribute("aria-selected")).toBe("true");
     expect(screen.getByRole("table", { name: "Approved" })).toBeTruthy();
+  });
+
+  it("opens an operating account's Payments online tab on its own Stripe account (P-034)", async () => {
+    vi.stubGlobal("location", { ...window.location, search: "?tab=online" });
+    const fetch = server();
+    const stripe = {
+      bank_account_id: "b1", bank_account: "Operating trust account", bank_last4: "1111", connected: true,
+      account_ends: "a1b2", charges_enabled: true, payouts_enabled: true, details_submitted: true,
+      requirements_due: [], payout_last4: "9999", payout_source: "stripe", payout_ok: false, using: false,
+      why_not: "payout bank doesn't match", connected_at: null, connected_by: null,
+    };
+    fetch.mockImplementation(async (path: string, init?: RequestInit) =>
+      path === "/api/payments/connect/banks/b1"
+        ? new Response(JSON.stringify(stripe))
+        : path === "/api/reconcile" ? new Response(JSON.stringify(BANKS))
+        : new Response(JSON.stringify(init?.method === "POST" ? {} : SHEET)));
+    render(<ReconcilePage me={{ ...ME, roles: ["admin"] }} id="b1" />);
+    expect((await screen.findByRole("tab", { name: "Payments online" })).getAttribute("aria-selected")).toBe("true");
+    expect((await screen.findByTestId("payout-bank")).textContent).toContain("Stripe pays out to an account ending in 9999");
+    expect(screen.getByRole("button", { name: "Continue setup" })).toBeTruthy();
+    cleanup();
+    vi.stubGlobal("location", { ...window.location, search: "" });
+    server();
+    render(<ReconcilePage me={ME} id="b2" />);
+    await screen.findByRole("tab", { name: "Transactions" });
+    expect(screen.queryByRole("tab", { name: "Payments online" })).toBeNull();
   });
 
   it("reads the worksheet at another day, and an account with nothing yet", async () => {
@@ -493,6 +587,7 @@ describe("ReconcilePage bank lines that look like bills", () => {
     fireEvent.change(screen.getByLabelText("Last day"), { target: { value: "2026-02-28" } });
     fireEvent.change(screen.getByLabelText("Closing balance"), { target: { value: "4070.00" } });
     fireEvent.click(screen.getByRole("button", { name: "Import statement" }));
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Import" }));
     expect(await screen.findByText(
       "Imported 2 lines, 02/01/2026 to 02/28/2026. 1 check matched to bill payments by number and amount.",
     )).toBeTruthy();

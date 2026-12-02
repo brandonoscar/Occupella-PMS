@@ -220,7 +220,9 @@ async function statementOf(where: Locator) {
   const total = async (label: string) =>
     amountIn(where.locator("dl > div").filter({ has: where.page().getByText(`${label}, all properties`, { exact: true }) }).locator("dd"));
   const properties: Record<string, { opening: number; closing: number; postings: number[] }> = {};
-  for (const table of await where.getByRole("table").all()) {
+  // A statement's tables, each captioned with its property (the Financials tab also lists the
+  // owner's draws, in a table of its own).
+  for (const table of await where.getByRole("table").filter({ has: where.page().locator("caption") }).all()) {
     const name = ((await table.locator("caption").textContent()) ?? "").trim();
     const rows = table.getByRole("row");
     const count = await rows.count();
@@ -887,6 +889,9 @@ test("a month of a company, start to end: a lease signed, rent in and a bounce, 
     await bookkeeper.getByLabel("First day").fill(firstDay);
     await bookkeeper.getByLabel("Last day").fill(lastDay);
     await bookkeeper.getByRole("button", { name: "Import statement" }).click();
+    await expect(bookkeeper.getByRole("alertdialog"))
+      .toContainText(`Import ${lines.length} lines, ${us(firstDay)} to ${us(lastDay)}:`);
+    await bookkeeper.getByRole("alertdialog").getByRole("button", { name: "Import" }).click();
     await expect(bookkeeper.getByText(`Imported ${lines.length} lines, ${us(firstDay)} to ${us(lastDay)}.`)).toBeVisible();
 
     // Every line pairs with the one transfer of its amount: nothing is left on either side.

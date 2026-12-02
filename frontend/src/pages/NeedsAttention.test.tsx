@@ -151,6 +151,12 @@ describe("Dashboard", () => {
         term_ended_on: "2026-10-10", rolled_on: "2026-10-11" }],
       autopays_moved: [{ lease_id: "l6", property: "Property 2", unit: "Unit 1", tenant: "Tenant 2",
         stopped_on: "2026-10-12" }],
+      part_disputes: [
+        { payment_id: "pd1", lease_id: "l7", owner_id: null, memo: "Tenant 3, Property 1 Unit 2",
+          disputed: "300.00", paid: "1250.00", opened_on: "2026-10-12" },
+        { payment_id: "pd2", lease_id: null, owner_id: "o4", memo: "Owner 4 / Property 4",
+          disputed: "50.00", paid: "400.00", opened_on: "2026-10-12" },
+      ],
     });
     render(<DashboardPage me={ME} />);
 
@@ -169,7 +175,12 @@ describe("Dashboard", () => {
       "Deposit to receive": ["Open lease", "/leases/l4"],
       "Month to month": ["Open lease", "/leases/l5"],
       "Autopay stopped": ["Open lease", "/leases/l6"],
+      "Dispute for part of a payment": ["Open owner", "/owners/o4"],
     });
+    // P-167: only the disputed part came off the books.
+    expect(screen.getByText(
+      "Tenant 3, Property 1 Unit 2 · $300.00 of $1,250.00 in dispute: only that part came off the books; the rest stays",
+    )).toBeTruthy();
     // P-065: an autopay saved at the company's old payments account stopped by itself.
     expect(screen.getByText(
       "Tenant 2 · Property 2, Unit 1 · saved at the old payments account: they were emailed to set it up again",
@@ -181,6 +192,37 @@ describe("Dashboard", () => {
     expect(screen.getByText("Rent deposited to the wrong property: $25.00, dated 10/10/2026, proposed by Bookkeeper 1")).toBeTruthy();
     expect(screen.getByText(
       "Unit 4, Property 1 (Tenant 1): its term ended 10/10/2026 with no renewal signed; month to month at the same rent since 10/11/2026",
+    )).toBeTruthy();
+  });
+
+  it("tells an admin each trust account whose Stripe account pays out elsewhere (P-169)", async () => {
+    server({
+      ...QUIET,
+      payout_banks: [
+        { bank_account_id: "b9", bank_account: "LLC two trust", standing: "doesn't match", payout_last4: "9999",
+          bank_last4: "1111" },
+        { bank_account_id: "b8", bank_account: "LLC three trust", standing: "unknown", payout_last4: null,
+          bank_last4: null },
+        { bank_account_id: "b7", bank_account: "LLC four trust", standing: "unknown", payout_last4: null,
+          bank_last4: "2222" },
+      ],
+    });
+    render(<DashboardPage me={ME} />);
+    const items = within(await list()).getAllByRole("listitem");
+    expect(items.map((item) => [item.getAttribute("aria-label"), within(item).getByRole("link").getAttribute("href")]))
+      .toEqual([
+        ["Payout bank doesn't match", "/bank-accounts/b9?tab=online"],
+        ["Payout bank doesn't match", "/bank-accounts/b8?tab=online"],
+        ["Payout bank doesn't match", "/bank-accounts/b7?tab=online"],
+      ]);
+    expect(screen.getByText(
+      "LLC two trust · Stripe pays out to ••••9999, not this trust account (••••1111): no payments online until it does",
+    )).toBeTruthy();
+    expect(screen.getByText(
+      "LLC three trust · Record this trust account's last four: no payments online until Stripe is known to pay out to it",
+    )).toBeTruthy();
+    expect(screen.getByText(
+      "LLC four trust · Stripe hasn't said where it pays out: confirm it from your Stripe dashboard before payments go online",
     )).toBeTruthy();
   });
 

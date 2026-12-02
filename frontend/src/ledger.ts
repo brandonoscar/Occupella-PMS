@@ -110,6 +110,8 @@ export function itemLabel(item: string): string {
     credit: "Credit",
     payment: "Payment",
     "bounced payment": "Payment returned",
+    // A lease end's credit of a fee the company keeps, given back as prepaid rent (M-153).
+    "fee given back": "Fee given back as prepaid rent",
     "owner-held deposit": "Deposit held by the owner",
     "owner-held deposit settled": "Deposit the owner held",
   }[item] ?? item;

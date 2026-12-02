@@ -21,11 +21,13 @@ import os
 import secrets
 import uuid
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import psycopg
 
 from pms import accounts, demo
+from pms.api import rent
 
 
 def main() -> None:
@@ -482,12 +484,15 @@ def main() -> None:
         seeded["features"] = {name: feature_pmc(app, tag, name) for name in FEATURES}
         autopay_saved_before(app, seeded["features"]["autopay"]["pmc_id"])
         draws_prepared(app, seeded["features"]["payouts"]["pmc_id"])
+        payouts_to_come_back(app, seeded["features"]["payout-returns"]["pmc_id"])
         for name in ("rent", "rent-terms"):
             rent_posted_on_the_first(app, seeded["features"][name]["pmc_id"])
         rent_past_due(app, seeded["features"]["reminders"]["pmc_id"])
+        package_paid_and_fees_taken_out(app, seeded["features"]["company-fees-back"]["pmc_id"])
         seeded["features"]["drafts"]["ids"] = drafts_named(
             app, seeded["features"]["drafts"]["pmc_id"]
         )
+        backups_stopped(seeded["features"]["staff-reinvite"]["pmc_id"])
         # Year close: books as of this year's first day, so last year's November is approved and
         # its December waits for approval in each trust bank account, whatever the day today.
         seeded["features"]["year-close"] = feature_pmc(
@@ -564,6 +569,151 @@ def draws_prepared(app: psycopg.Connection[Any], pmc_id: str) -> None:
     app.execute("SELECT trust_prepare_owner_draws(%s, %s)", (pmc_id, today))
 
 
+def package_paid_and_fees_taken_out(app: psycopg.Connection[Any], pmc_id: str) -> None:
+    """The company-fees-back feature's PMC (docs/edge-cases.md M-153): Drew Sample's lease owes a
+    $30.00 resident benefit package every month, which the company keeps; this month's was
+    charged on the first and paid in full, and then the company took its fees out of trust. So
+    when the lease ends early this month, what the company owes back waits for its own deposit."""
+    first = datetime.now(UTC).date().replace(day=1)
+    lease = app.execute(
+        "SELECT lt.lease_id FROM trust_lease_tenants AS lt"
+        " JOIN trust_tenants AS t ON t.id = lt.tenant_id"
+        " WHERE t.pmc_id = %s AND t.display_name = 'Drew Sample'",
+        (pmc_id,),
+    ).fetchone()[0]
+    kind = app.execute(
+        "SELECT id FROM trust_charge_types WHERE pmc_id = %s"
+        " AND trust_charge_type_name(id) = 'Resident benefit package'",
+        (pmc_id,),
+    ).fetchone()[0]
+    recurring = app.execute(
+        "INSERT INTO trust_recurring_charges (pmc_id, lease_id, kind, amount, memo, starts_on,"
+        " charge_type_id) VALUES (%s, %s, 'fee', 30.00, 'Resident benefit package', %s, %s)"
+        " RETURNING id",
+        (pmc_id, lease, first, kind),
+    ).fetchone()[0]
+    charge = app.execute(
+        "INSERT INTO trust_charges (pmc_id, lease_id, due_on, kind, amount, memo,"
+        " recurring_charge_id) VALUES (%s, %s, %s, 'fee', 30.00, 'Resident benefit package', %s)"
+        " RETURNING id",
+        (pmc_id, lease, first, recurring),
+    ).fetchone()[0]
+    with app.transaction():
+        paid = rent.record_payment(
+            app,
+            uuid.UUID(pmc_id),
+            lease,
+            uuid.uuid4(),
+            Decimal("30.00"),
+            first,
+            "Check 3030",
+            method="check",
+            chosen=[(charge, Decimal("30.00"))],
+        )
+    bank = app.execute(
+        "SELECT a.bank_account_id FROM pgledger_transfers AS t"
+        " JOIN trust_ledger_accounts AS a ON a.ledger_account_id = t.to_account_id"
+        " WHERE t.id = %s",
+        (paid.transfers[0],),
+    ).fetchone()[0]
+    app.execute("SELECT trust_withdraw_pmc_fees(%s, %s, 'seed-fees', NULL, now())", (pmc_id, bank))
+
+
+def payouts_to_come_back(app: psycopg.Connection[Any], pmc_id: str) -> None:
+    """The payout-returns feature's PMC (docs/edge-cases.md P-115, P-116, P-121), as of today:
+    Demo Owner A was paid $400.00 for Birch Flats by ACH; Demo Owner B $200.00 for Aspen Row by
+    check 6001 from a run whose checks the PMS printed; and Demo Plumbing Co's bill PLB-R1 of
+    $120.00 for Cedar House was paid by ACH and PLB-R2 of $80.00 by check 5900, a number from before
+    the account's checks were printed. Each owner sent the money in first."""
+    today = datetime.now(UTC)
+
+    def account(owner: str, place: str) -> str:
+        return app.execute(
+            "SELECT a.ledger_account_id FROM trust_ledger_accounts AS a"
+            " JOIN trust_owners AS o ON o.id = a.owner_id"
+            " JOIN trust_properties AS p ON p.id = a.property_id"
+            " WHERE a.pmc_id = %s AND o.display_name = %s AND p.display_name = %s",
+            (pmc_id, owner, place),
+        ).fetchone()[0]
+
+    def way(transfer: str, method: str, number: str | None = None) -> None:
+        app.execute(
+            "INSERT INTO trust_payout_methods (pmc_id, transfer_id, method, check_number)"
+            " VALUES (%s, %s, %s, %s)",
+            (pmc_id, transfer, method, number),
+        )
+
+    def draw(owner: str, place: str, amount: str) -> str:
+        key = f"seed-draw-{place}"
+        app.execute(
+            "SELECT trust_record_owner_contribution(%s, %s, %s, %s, %s, %s)",
+            (pmc_id, account(owner, place), f"seed-in-{place}", amount, today, "For the draw"),
+        )
+        app.execute(
+            "SELECT trust_draw_owner(%s, %s, %s, %s, %s)",
+            (pmc_id, account(owner, place), key, amount, today),
+        )
+        return app.execute(
+            "SELECT transfer_id FROM trust_owner_draws WHERE pmc_id = %s AND request_key = %s",
+            (pmc_id, key),
+        ).fetchone()[0]
+
+    way(draw("Demo Owner A", "Birch Flats", "400.00"), "EFT")
+    by_check = draw("Demo Owner B", "Aspen Row", "200.00")
+    way(by_check, "check", "6001")
+    bank = app.execute(
+        "SELECT bank_account_id FROM trust_ledger_accounts WHERE ledger_account_id = %s",
+        (account("Demo Owner B", "Aspen Row"),),
+    ).fetchone()[0]
+    app.execute(
+        "INSERT INTO trust_bank_payout_settings (pmc_id, bank_account_id, first_check_number)"
+        " VALUES (%s, %s, 6001)",
+        (pmc_id, bank),
+    )
+    run = app.execute(
+        "INSERT INTO trust_payout_runs (pmc_id, bank_account_id, kind, method, paid_on, request_id)"
+        " VALUES (%s, %s, 'owners', 'check', %s, gen_random_uuid()) RETURNING id",
+        (pmc_id, bank, today.date()),
+    ).fetchone()[0]
+    owner_b = app.execute(
+        "SELECT id FROM trust_owners WHERE pmc_id = %s AND display_name = 'Demo Owner B'", (pmc_id,)
+    ).fetchone()[0]
+    app.execute(
+        "INSERT INTO trust_payout_run_items (run_id, pmc_id, transfer_id, owner_id)"
+        " VALUES (%s, %s, %s, %s)",
+        (run, pmc_id, by_check, owner_b),
+    )
+    cedar = account("Demo Owner A", "Cedar House")
+    app.execute(
+        "SELECT trust_record_owner_contribution(%s, %s, 'seed-in-bill', 200.00, %s,"
+        " 'For the bills')",
+        (pmc_id, cedar, today),
+    )
+    vendor = app.execute(
+        "SELECT id FROM trust_vendors WHERE pmc_id = %s AND display_name = 'Demo Plumbing Co'",
+        (pmc_id,),
+    ).fetchone()[0]
+    for reference, amount, method, number in (
+        ("PLB-R1", "120.00", "EFT", None),
+        ("PLB-R2", "80.00", "check", "5900"),
+    ):
+        bill = app.execute(
+            "INSERT INTO trust_bills (pmc_id, vendor_id, ledger_account_id, reference, bill_date,"
+            " due_on, amount, memo) VALUES (%s, %s, %s, %s, %s, %s, %s, 'Drain') RETURNING id",
+            (pmc_id, vendor, cedar, reference, today.date(), today.date(), amount),
+        ).fetchone()[0]
+        app.execute(
+            "INSERT INTO trust_bill_approvals (pmc_id, bill_id, approved_on, approved_by)"
+            " VALUES (%s, %s, %s, 'Demo Owner A')",
+            (pmc_id, bill, today.date()),
+        )
+        paid = app.execute(
+            "SELECT trust_pay_bill_part(%s, %s, %s, %s, %s)",
+            (pmc_id, bill, amount, f"seed-pay-{reference}", today),
+        ).fetchone()[0]
+        way(paid, method, number)
+
+
 def rent_past_due(app: psycopg.Connection[Any], pmc_id: str) -> None:
     """The reminders feature's PMC: Drew Sample's lease owes $1,180.00 of rent due ten days ago,
     whatever the day today, and Drew has an email on file, so the Dashboard's Send reminder has
@@ -600,6 +750,19 @@ def drafts_named(app: psycopg.Connection[Any], pmc_id: str) -> dict[str, str]:
         (pmc_id, tenant, "drew.sample.drafts@example.com"),
     )
     return {"drew": str(tenant), "aspen_row": str(prop)}
+
+
+def backups_stopped(pmc_id: str) -> None:
+    """The backup service's last good dump two days ago and a failure since (H-031), written as
+    the backup service writes them, as the database's owner: the Dashboard tells the admins."""
+    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as owner:
+        owner.execute(
+            "INSERT INTO trust_backup_runs (pmc_id, ok, detail, finished_at) VALUES"
+            " (%s, true, 'pms-synthetic.dump, made and read back', now() - interval '50 hours'),"
+            " (%s, false, 'the backup failed: its reason is in the backup service''s log',"
+            "  now() - interval '2 hours')",
+            (pmc_id, pmc_id),
+        )
 
 
 # The feature tests (frontend/e2e/features.spec.ts), each on a demo PMC of its own.
@@ -645,6 +808,7 @@ FEATURES = (
     "rent-due-day",
     "owner-fees",
     "company-covers",
+    "company-fees-back",
     "prepaid-rent",
     "shared-bills",
     "ownership",
@@ -679,8 +843,11 @@ FEATURES = (
     "unit-details",
     "online-payments",
     "owners-pay-online",
+    "refunds",
     "autopay",
     "payouts",
+    "payout-returns",
+    "statement-removals",
     "receive-payment",
     "tax-ids",
     "ai-keys",
@@ -700,6 +867,10 @@ FEATURES = (
     "stripe-connect",
     "time-zone",
     "portal-two-step",
+    "commercial-leases",
+    "logins-back",
+    "staff-reinvite",
+    "company-logins",
 )
 
 

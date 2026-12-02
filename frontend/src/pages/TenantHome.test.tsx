@@ -12,6 +12,7 @@ import {
   leaseLabel,
   leaseDocuments,
   leaseTermLabel,
+  leftLine,
   monthlyLabel,
   nextChargeLabel,
   rentChangeNotice,
@@ -156,6 +157,19 @@ describe("TenantHome", () => {
     expect(screen.getByRole("link", { name: "Deposit statement (PDF)" }).getAttribute("href")).toBe(
       "/api/tenant/leases/1/deposit-statement",
     );
+  });
+
+  it("says a lease they left reads only up to their day, with its balance on that day", async () => {
+    server({
+      "GET /api/tenant/leases": [{ ...lease("1", false), left_on: "2026-05-15", balance_due: "0.00" }],
+      "GET /api/tenant/requests": [],
+      "GET /api/tenant/renewals": [],
+      "GET /api/tenant/leases/1/ledger": LEDGER,
+    });
+    render(<TenantHome me={ME} />);
+    expect((await screen.findByTestId("left-lease")).textContent).toBe(leftLine("2026-05-15"));
+    expect(screen.getByText("Balance on 05/15/2026")).toBeTruthy();
+    expect(screen.queryByText("Balance due today")).toBeNull();
   });
 
   it("says what security deposit the signed lease asks and what is still to give", async () => {
@@ -629,5 +643,13 @@ describe("leaseDocuments", () => {
     expect(leaseDocuments({ files: [file("lease document", "d"), file("lease document", "mine", true)] })
       .map((f) => f.url)).toEqual(["d"]);
     expect(leaseDocuments({ files: [file("lease document", "mine", true)] })).toEqual([]);
+  });
+});
+
+describe("leftLine", () => {
+  it("names the day they left and what the lease shows", () => {
+    expect(leftLine("2026-05-15")).toBe(
+      "You left this lease on 05/15/2026. It shows what was charged, paid and filed up to that day.",
+    );
   });
 });

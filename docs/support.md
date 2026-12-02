@@ -26,8 +26,15 @@ with an active login is emailed:
 |---|---|---|
 | The company's nightly run failed (rent, late fees, recurring bills, monthly fees, recurring work orders and their emails) | "<company>: the nightly run of MM/DD/YYYY failed" | per admin and day |
 | An email was given up on after its fifth failed attempt (an alert's own email aside) | "<company>: emails are not going out" | per admin and day |
+| No good backup of the books in over 26 hours, on a server whose backup service records them (`trust_backup_runs`, below) | "<company>: the books haven't been backed up in over a day" | per admin and day (the nightly run) |
 
 Each alert is kept in `trust_admin_alerts`: who was told, what failed and on which day.
+
+Each admin's Dashboard also shows, under **For admins**, what the server itself needs, emailed or
+not: the backups that stopped (as above), a proxy sending `X-Forwarded-For` that
+`PMS_TRUSTED_PROXIES` doesn't name (heard from in the last hour by that server process; setting it
+takes a restart, which clears it; docs/edge-cases.md H-067), and staff members another admin asked
+to invite again, waiting for a second admin's approval on Settings, Logins (U-015).
 
 What does **not** reach anyone by itself:
 - **Anything, while the server sends no email.** `compose.yaml` sets no sender, so out of the box
@@ -38,11 +45,12 @@ What does **not** reach anyone by itself:
   `GET /health` answers 503 `database unavailable` (200 `ok` otherwise); a monitoring service of
   the company's own can watch it. Nothing in the PMS does.
 - **An error answering a request** (a 500). It is in the log, with its traceback.
-- **A backup that failed.** That shows in the backup job's own output (docs/backup.md), and once
-  no good dump is less than 26 hours old the backup service reads unhealthy in
-  `docker compose -f compose.selfhost.yaml ps` (a monitoring service of the company's own can watch it). No admin is
-  emailed and the Dashboard says nothing: a server may hold several companies, and whom to tell
-  about the server's backup is not decided (NOT VERIFIED that anyone looks at `ps`).
+- **A backup that never records.** The backup service writes each run's result for every
+  company over psql (`trust_backup_runs`; docs/backup.md). A server with no backup service
+  (hosted, whose backups are its database host's, or one not set up) records none, and nothing
+  is said: no rows reads as unknown, never as failing. A backup that can't reach the database
+  records nothing either, and the admins hear of it once no good one is 26 hours old. The backup
+  service also reads unhealthy in `docker compose -f compose.selfhost.yaml ps` then.
 
 ## Where the logs are
 

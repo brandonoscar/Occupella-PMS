@@ -300,6 +300,23 @@ class TenantLease(LeaseLine):
     property: Ref
 
 
+class TenantLogin(BaseModel):
+    login_id: UUID
+    email: str
+    portal: Portal
+
+
+# Each login a tenant signs in with (their first record's, for a record linked to it), oldest first.
+TENANT_LOGINS = """
+SELECT g.id, g.email,
+       CASE WHEN g.disabled_at IS NOT NULL THEN 'disabled'
+            WHEN NOT trust_login_in_use(g.id) THEN 'invited' ELSE 'active' END
+FROM trust_logins AS g
+WHERE g.pmc_id = %(pmc)s AND g.tenant_id IN (SELECT trust_tenant_records(%(pmc)s, %(tenant)s))
+ORDER BY g.created_at, g.id
+"""
+
+
 class OtherRecord(BaseModel):
     """The same person's record at another property (migration 0105)."""
 
@@ -321,11 +338,14 @@ class Tenant(BaseModel):
     prepaid: str
     deposit: str
     leases: list[TenantLease]
-    # Whether they can sign in to the portal, and their login's email.
+    # Whether they can sign in to the portal, and their login's email (their best login's).
     portal: Portal
     login_email: str | None
     # Renting at other properties too: their records there, each with its own leases and money.
     same_person: list[OtherRecord]
+    # Every portal login of theirs: a company signs in with several, each its own email (the
+    # founder, 11/15), oldest first.
+    logins: list[TenantLogin] = []
 
 
 # The person's records but the one asked about (%(pmc)s, %(tenant)s), by property; first when
@@ -402,6 +422,12 @@ def tenant_page(session: Staff, conn: Conn, tenant_id: UUID) -> Tenant:
             OtherRecord(id=record, property=Ref(id=place, name=named), first=first)
             for record, place, named, first in conn.execute(
                 SAME_PERSON, {"pmc": session.pmc_id, "tenant": tenant_id}
+            ).fetchall()
+        ],
+        logins=[
+            TenantLogin(login_id=i, email=e, portal=po)
+            for i, e, po in conn.execute(
+                TENANT_LOGINS, {"pmc": session.pmc_id, "tenant": tenant_id}
             ).fetchall()
         ],
     )
@@ -672,11 +698,7 @@ ORDER BY g.ledger_account_id, g.starts_on DESC
 """
 OWNER_PORTAL = """
 LEFT JOIN trust_logins AS g ON g.pmc_id = o.pmc_id AND g.owner_id = o.id
-LEFT JOIN LATERAL (
-    SELECT g.id AS login_id
-    WHERE EXISTS (SELECT 1 FROM trust_login_secrets AS x WHERE x.login_id = g.id)
-       OR EXISTS (SELECT 1 FROM trust_external_identities AS e WHERE e.login_id = g.id)
-) AS s ON true
+LEFT JOIN LATERAL (SELECT g.id AS login_id WHERE trust_login_in_use(g.id)) AS s ON true
 """
 
 

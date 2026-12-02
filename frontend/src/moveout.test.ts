@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { MoveOut } from "./moveout";
 import {
   chargeLabel,
+  endBody,
   feeLabel,
   hasEnded,
   leaseLabel,
@@ -107,5 +108,12 @@ describe("moveOutStatus", () => {
       .toBe("Emailed Tenant A at a@example.com; no email on file for Tenant B.");
     expect(sentLine({ emailed: [], without_email: ["Tenant B"] }))
       .toBe("No email on file for Tenant B: add one on their page.");
+  });
+});
+
+describe("endBody", () => {
+  it("sends the day the tenants left only when staff give one", () => {
+    expect(endBody("2026-07-31", "")).toEqual({ ends_on: "2026-07-31" });
+    expect(endBody("2026-07-31", "2026-07-20")).toEqual({ ends_on: "2026-07-31", vacated_on: "2026-07-20" });
   });
 });

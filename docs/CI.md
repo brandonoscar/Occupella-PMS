@@ -220,13 +220,14 @@ starts and control characters, money, days, times in random zones, NULLs), and c
 built yet. A PR can't drop an entry or one of its tests, unless a founder's decision replaced
 what the entry guarded: then a `[[retired]]` row names it, the decision record in `docs/adr/` and
 the entry, with tests, that replaced it (the in-house e-signing of ADR 0008 retired signing
-through a partner). PRs run 200 examples per property, in two halves side by side in the one
+through a partner). PRs run 200 examples per property, in three shards side by side in the one
 `properties` job, dealt by the same measured times (in one run they had grown to 28 to 31
-minutes and hit the job's 35-minute cap on PR #168; each half is about 19 minutes on a 4-core
-container). Nightly runs 3,000 examples per property, each
+minutes and hit the job's 35-minute cap on PR #168; two halves were about 19 minutes each on a
+4-core container, and three since the refunds' property took each half past three quarters of
+the cap). Nightly runs 3,000 examples per property, each
 property twice with a seed of its own, and the properties rotate: night n (days since 1970)
-takes part n mod 4 + 1 of them, dealt into 4 shards by each test's measured PR seconds
-(`ci/property-times.toml`, `PMS_TEST_ROTATION`, `PMS_TEST_SHARD_TIMES`), so 8 jobs a night and
+takes part n mod 4 + 1 of them, dealt into 5 shards by each test's measured PR seconds
+(`ci/property-times.toml`, `PMS_TEST_ROTATION`, `PMS_TEST_SHARD_TIMES`), so 10 jobs a night and
 every property's nightly run once every 4 nights. 3,000 examples cost some 50 times 200, not 15:
 Hypothesis grows its examples as it goes, so the first 200 are the cheap ones (the audit property
 took about 3 minutes for 200 and was some 2,100 examples into 3,000 at 100 minutes, measured
@@ -693,11 +694,11 @@ Plan: 20 concurrent jobs across the account; PR CI at most 8, nightly at most 20
   `deps-and-secrets`, a job of seconds, has finished), so a PR never has more than 8 jobs
   running at once.
 - Nightly runs are staggered, though the property jobs now run into the later ones' hours:
-  - 03:17 UTC ledger-invariants (8 property jobs of up to 4.5 hours; 6 API fuzz jobs, 2 timing,
+  - 03:17 UTC ledger-invariants (10 property jobs of up to 4.5 hours; 6 API fuzz jobs, 2 timing,
     many-staff, fast-forward, speed and the 2 jobs begun the day before, all done within the
-    hour: 21 at first, GitHub queuing the one past 20 until a job ends, and 8 after 04:17).
+    hour: 23 at first, GitHub queuing the three past 20 until jobs end, and 10 after 04:17).
     The property jobs overlap mutation (2 to 3 hours from 04:17, measured 10/21 to 10/23), so up
-    to 18 jobs run at once, and on a Monday the security jobs can bring that to 22: GitHub queues what is
+    to 20 jobs run at once, and on a Monday the security jobs can bring that to 24: GitHub queues what is
     past 20 until one ends, and a PR's checks then wait too;
   - 04:17 mutation (8 SQL shards and 1 Python job, then 1 scoring job);
   - 05:17 selfhost (1);

@@ -29,6 +29,7 @@ from uuid import UUID, uuid5
 
 import psycopg
 from fastapi import HTTPException
+from pydantic import BaseModel
 
 from pms import connect
 from pms.api import online_payments as op
@@ -171,13 +172,16 @@ def reinstate(conn: psycopg.Connection[Any], row: op.Row, day: date) -> None:
     """The payment recorded again as it first was: the property's owners as then, or the owner's
     account it went to when staff chose one (docs/edge-cases.md P-040)."""
 
+    # What came back of it: all of it, or a dispute's part (P-167).
+    amount = posted_amount(conn, row.pmc_id, op.bounce_key(row.id)) or row.amount
+
     def again(account: str | None) -> None:
         rent.record_payment(
             conn,
             row.pmc_id,
             row.lease_id,
             reinstated_request(row.id),
-            row.amount,
+            amount,
             op.open_day(conn, row, day),
             reference=row.partner_ref,
             method="online",
@@ -229,7 +233,7 @@ def settle_tenant(conn: psycopg.Connection[Any], row: op.Row, on: date | None = 
             row.pmc_id,
             bank,
             tenant_fee_again_key(row.id),
-            row.tenant_fee,
+            posted_amount(conn, row.pmc_id, op.tenant_fee_back_key(row.id)) or ZERO,
             day,
             f"Processing fee back with a dispute won – {memo}",
         )
@@ -283,7 +287,14 @@ def settle_owner(
         conn,
         lambda: conn.execute(
             "SELECT trust_record_owner_contribution(%s, %s, %s, %s, %s, %s)",
-            (row.pmc_id, row.account, key, row.amount, rent.at(won_on), "Dispute won: paid back"),
+            (
+                row.pmc_id,
+                row.account,
+                key,
+                posted_amount(conn, row.pmc_id, owner_payments.return_key(row.id)) or row.amount,
+                rent.at(won_on),
+                "Dispute won: paid back",
+            ),
         ),
     ):
         return
@@ -419,3 +430,68 @@ def waiting(conn: psycopg.Connection[Any], pmc_id: UUID) -> list[op.Waiting]:
             for kind, owes_now in what
         ]
     return items
+
+
+# --- a dispute for part of a payment (docs/edge-cases.md P-167) --------------------------------
+
+
+class PartDispute(BaseModel):
+    payment_id: UUID
+    # A tenant's payment's lease, or the owner of an owner's payment.
+    lease_id: UUID | None
+    owner_id: UUID | None
+    memo: str
+    # What the dispute is for, of what was paid.
+    disputed: str
+    paid: str
+    opened_on: date
+
+
+# Disputes still open for part of their payment: the part came back, the rest stays booked.
+PART_DISPUTES = """
+SELECT d.online_payment_id, d.owner_payment_id, d.happened_at,
+       coalesce(e.returned_amount, o.returned_amount)
+FROM trust_connect_disputes AS d
+LEFT JOIN trust_online_payment_events AS e
+    ON e.payment_id = d.online_payment_id AND e.kind = 'returned'
+LEFT JOIN trust_owner_online_payment_events AS o
+    ON o.payment_id = d.owner_payment_id AND o.kind = 'returned'
+WHERE d.pmc_id = %s AND d.kind = 'opened'
+  AND coalesce(e.returned_amount, o.returned_amount) IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM trust_connect_disputes AS c
+                  WHERE c.kind IN ('won', 'lost')
+                    AND (c.online_payment_id, c.owner_payment_id)
+                        IS NOT DISTINCT FROM (d.online_payment_id, d.owner_payment_id))
+ORDER BY d.happened_at, d.id
+"""
+
+
+def part_disputes(conn: psycopg.Connection[Any], pmc_id: UUID) -> list[PartDispute]:
+    """Card disputes open for part of their payment, for the Dashboard: only that part came off
+    the books, so staff see what is in dispute and what stays."""
+    found = []
+    for tenant_payment, owner_payment, opened, part in conn.execute(
+        PART_DISPUTES, (pmc_id,)
+    ).fetchall():
+        if tenant_payment is not None:
+            row = op.row_of(conn, tenant_payment)
+            assert row is not None
+            lease_id, owner_id = row.lease_id, None
+            memo, paid = rent.lease_memo(conn, row.lease_id), row.amount + row.tenant_fee
+        else:
+            owners = owner_payments.row_of(conn, owner_payment)
+            assert owners is not None
+            place = owner_payments.where(conn, owners.account)
+            lease_id, owner_id, memo, paid = None, place.owner_id, place.memo, owners.amount
+        found.append(
+            PartDispute(
+                payment_id=tenant_payment or owner_payment,
+                lease_id=lease_id,
+                owner_id=owner_id,
+                memo=memo,
+                disputed=rent.cents(Decimal(part)),
+                paid=rent.cents(paid),
+                opened_on=op.day_of(conn, pmc_id, opened),
+            )
+        )
+    return found

@@ -1,6 +1,6 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ConnectView } from "../connect";
+import type { BankConnection, ConnectView } from "../connect";
 import { ConnectCard } from "./ConnectCard";
 
 afterEach(() => {
@@ -8,19 +8,30 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const VIEW: ConnectView = {
-  offered: true,
-  platform: "fake_connect",
-  live: false,
+const BANK: BankConnection = {
+  bank_account_id: "b1",
+  bank_account: "LLC one trust",
+  bank_last4: null,
   connected: false,
   account_ends: null,
   charges_enabled: false,
   payouts_enabled: false,
   details_submitted: false,
   requirements_due: [],
+  payout_last4: null,
+  payout_source: null,
+  payout_ok: false,
   using: false,
+  why_not: "off",
   connected_at: null,
   connected_by: null,
+};
+
+const VIEW: ConnectView = {
+  offered: true,
+  platform: "fake_connect",
+  live: false,
+  banks: [BANK],
   may_change: true,
   fees: [
     { method: "ach", words: "$0.50" },
@@ -34,9 +45,8 @@ const VIEW: ConnectView = {
 
 function server(...views: ConnectView[]) {
   const fetch = vi.fn(async (path: string, init?: RequestInit) => {
-    if (path.endsWith("/start")) return new Response(JSON.stringify({ url: "/pay/fake-connect#fake_acct_a1b2c3" }));
     if (path.endsWith("/card-fees")) return new Response(null, { status: 204 });
-    if (init?.method === "POST" && !path.endsWith("/refresh")) return new Response(null, { status: 204 });
+    if (init?.method === "POST") return new Response(null, { status: 204 });
     return new Response(JSON.stringify(views.length > 1 ? views.shift() : views[0]));
   });
   vi.stubGlobal("fetch", fetch);
@@ -51,29 +61,51 @@ describe("ConnectCard", () => {
     await vi.waitFor(() => expect(container.textContent).toBe(""));
   });
 
-  it("lets an admin connect the company's Stripe account on Stripe's own pages", async () => {
-    const fetch = server(VIEW);
-    const assign = vi.fn();
-    vi.stubGlobal("location", { ...window.location, assign });
+  it("lists each operating trust account's Stripe account, each connected from its own page", async () => {
+    server({
+      ...VIEW,
+      banks: [
+        { ...BANK, bank_account_id: "b1", bank_account: "LLC one trust", connected: true, account_ends: "c3d4",
+          charges_enabled: true, payouts_enabled: true, bank_last4: "1111", payout_last4: "1111",
+          payout_source: "stripe", payout_ok: true, using: true, why_not: null },
+        { ...BANK, bank_account_id: "b2", bank_account: "LLC two trust" },
+      ],
+    });
     render(<ConnectCard />);
-    expect((await screen.findByTestId("connect-status")).textContent).toBe(
-      "Not connected. Connect your Stripe account to take rent by bank and card.",
-    );
+    const list = await screen.findByRole("list", { name: "Stripe accounts" });
+    const rows = within(list).getAllByRole("listitem");
+    expect(rows).toHaveLength(2);
+    expect(within(rows[0]!).getByRole("link", { name: "LLC one trust" }).getAttribute("href"))
+      .toBe("/bank-accounts/b1?tab=online");
+    expect(within(rows[0]!).getByTestId("connect-status").textContent)
+      .toBe("Connected: Stripe account ending in c3d4. Payments go through it.");
+    expect(within(rows[0]!).getByText("Takes payments")).toBeTruthy();
+    expect(within(rows[1]!).getByTestId("connect-status").textContent)
+      .toBe("Not connected. Connect a Stripe account to take this account's rent by bank and card.");
     expect(screen.getByTestId("connect-fees").textContent).toContain("bank $0.50, card $0.50");
-    fireEvent.click(screen.getByRole("button", { name: "Connect Stripe" }));
-    await vi.waitFor(() => expect(assign).toHaveBeenCalledWith("/pay/fake-connect#fake_acct_a1b2c3"));
-    expect(fetch.mock.calls.some(([path, init]) => path === "/api/payments/connect/start" && init?.method === "POST")).toBe(true);
+    // Connecting happens on each bank account's page, not here.
+    expect(screen.queryByRole("button", { name: "Connect Stripe" })).toBeNull();
   });
 
-  it("says what Stripe still needs, and only an admin connects", async () => {
-    server({ ...VIEW, connected: true, account_ends: "c3d4", requirements_due: ["external_account"], may_change: false });
+  it("says in plain words where Stripe pays out to another bank, and what Stripe still needs", async () => {
+    server({
+      ...VIEW,
+      banks: [{ ...BANK, connected: true, account_ends: "c3d4", charges_enabled: true, bank_last4: "1111",
+        payout_last4: "9999", payout_source: "stripe", why_not: "payout bank doesn't match",
+        requirements_due: ["external_account"] }],
+    });
     render(<ConnectCard />);
-    expect((await screen.findByTestId("connect-status")).textContent).toBe(
-      "Connected, but Stripe needs more before it takes payments. Continue setup.",
+    expect((await screen.findByRole("alert")).textContent).toContain(
+      "Stripe pays out to an account ending in 9999, not this trust account (ending in 1111).",
     );
+    expect(screen.getByText("No payments online")).toBeTruthy();
     expect(screen.getByTestId("connect-requirements").textContent).toBe("Stripe still needs: external_account.");
-    expect(screen.getByText("Setup not finished")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Continue setup" })).toBeNull();
+  });
+
+  it("says to add an operating trust account first when there is none", async () => {
+    server({ ...VIEW, banks: [] });
+    render(<ConnectCard />);
+    expect((await screen.findByTestId("connect-status")).textContent).toContain("Add an operating trust account");
   });
 
   it("saves who pays the card fee and shows each state's rule", async () => {
@@ -105,13 +137,5 @@ describe("ConnectCard", () => {
     const saved = screen.getByLabelText("Who pays the card fee") as HTMLSelectElement;
     expect(saved.value).toBe("tenant");
     expect((screen.getByRole("button", { name: "Save card fee" }) as HTMLButtonElement).disabled).toBe(true);
-  });
-
-  it("asks Stripe on the admin's return from onboarding", async () => {
-    vi.stubGlobal("location", { ...window.location, search: "?connect=back" });
-    const fetch = server({ ...VIEW, connected: true, charges_enabled: true, using: true, account_ends: "a1b2" });
-    render(<ConnectCard />);
-    expect((await screen.findByTestId("connect-status")).textContent).toContain("Payments go through it");
-    expect(fetch.mock.calls[0]?.[0]).toBe("/api/payments/connect/refresh");
   });
 });

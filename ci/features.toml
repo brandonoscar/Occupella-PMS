@@ -20,7 +20,7 @@
 
 [[feature]]
 id = "logins"
-statement = "Staff invite a staff member (from the staff page), owner or tenant (from their own page) by email; the invite sets a password (and for staff an authenticator); people sign in and out; a wrong email or password is refused without saying which; Logins lists everyone's login by status, and an admin disables one for good from its row's menu, which signs it out. A tenant or an owner gives a phone as they set their password (kept as E.164, and as their contact phone) and says whether the company may text them, the box unchecked unless they check it; each answer is kept with the words shown and when. Staff are asked neither. On a server that holds one company, the sign-in page needs no link: it signs in to that company and names it; on a server with more, it names none and asks for the company's link."
+statement = "Staff invite a staff member (from the staff page), owner or tenant (from their own page) by email; the invite sets a password (and for staff an authenticator); people sign in and out; a wrong email or password is refused without saying which; Logins lists everyone's login by status, and an admin disables one from its row's menu, which signs it out. A tenant or an owner gives a phone as they set their password (kept as E.164, and as their contact phone) and says whether the company may text them, the box unchecked unless they check it; each answer is kept with the words shown and when. Staff are asked neither. On a server that holds one company, the sign-in page needs no link: it signs in to that company and names it; on a server with more, it names none and asks for the company's link."
 operations = [
   "GET /api/sign-in",
   "POST /api/invites",
@@ -39,6 +39,20 @@ browser = [
   "portal.spec.ts › staff enroll an authenticator, invite a tenant and see a repair through",
   "features.spec.ts › a tenant gives their phone at sign-up and says texts are OK, the box unchecked until they check it; staff see the phone on their page",
   "features.spec.ts › only staff holding a role do its work: an admin grants pay-out and adds staff, staff sign in again with their code, and a disabled login is signed out for good",
+]
+
+[[feature]]
+id = "login-safeguards"
+statement = "The founder's decisions of 11/15 (docs/edge-cases.md U-010, U-014, U-015, H-031, H-067): an admin brings a disabled login back from Logins, saying why, after which it takes a new invite and its old session and password stay dead; an invite to someone who signs in already is only emailed, never shown, and a staff member's waits for a second admin, who approves it from Logins (the Dashboard says so); a tenant that is a company signs in with a second login of its own, invited from the tenant's page, to the same lease; and the Dashboard tells admins when the books haven't been backed up in over a day and when a proxy the server doesn't trust sends X-Forwarded-For."
+operations = [
+  "POST /api/logins/{login_id}/enable",
+  "GET /api/invites/requests",
+  "POST /api/invites/requests/{request_id}/approve",
+]
+browser = [
+  "features.spec.ts › an admin brings a disabled login back, saying why; its old session stays ended and a new invite signs the tenant in again",
+  "features.spec.ts › inviting again a staff member who signs in waits for a second admin, who approves it from the Dashboard's note; its link is never shown",
+  "features.spec.ts › a company tenant signs in with a second login of its own, invited from the tenant's page, to the same lease",
 ]
 
 [[feature]]
@@ -940,15 +954,16 @@ browser = [
 
 [[feature]]
 id = "unapplied-cash"
-statement = "Staff record money that came into an operating trust bank account and can't be matched yet as unapplied cash on Banking (who it seems to be from, how it came, the day and a memo), held in that account's unapplied cash account and listed oldest first with how long it has waited; they apply it, all or part, to a lease they find (it pays what the lease owes as Receive payment does, rent first, the rest prepaid rent, and its tenants get a receipt) or refund it after confirming the amount (a payout: disburse and the account's signers), never past what is left. Month-end isn't approved while any is held, and the three-way reconciliation shows it on a line of its own."
+statement = "Staff record money that came into an operating trust bank account and can't be matched yet as unapplied cash on Banking (who it seems to be from, how it came, the day and a memo), held in that account's unapplied cash account and listed oldest first with how long it has waited; they apply it, all or part, to a lease they find (it pays what the lease owes as Receive payment does, rent first, the rest prepaid rent, and its tenants get a receipt) refund it after confirming the amount (a payout: disburse and the account's signers), or, when it was an owner's money, record it after confirming the amount as that owner's contribution to a property account of theirs in the same trust bank account (owners' money work), never past what is left. Month-end isn't approved while any is held, and the three-way reconciliation shows it on a line of its own."
 operations = [
   "GET /api/unapplied",
   "POST /api/unapplied",
   "POST /api/unapplied/{receipt_id}/apply",
   "POST /api/unapplied/{receipt_id}/refund",
+  "POST /api/payables/contributions/unapplied/{receipt_id}",
 ]
 browser = [
-  "features.spec.ts › staff record money they can't match yet as unapplied cash, month-end waits for it, and they apply part to a lease and refund the rest",
+  "features.spec.ts › staff record money they can't match yet as unapplied cash, month-end waits for it, and they apply part to a lease, record part as an owner's money and refund the rest",
 ]
 
 [[feature]]
@@ -1142,6 +1157,17 @@ browser = [
 ]
 
 [[feature]]
+id = "refunds"
+statement = "Refunds happen in Occupella, never in Stripe's dashboard (migration 20261116000100, the founder, 2026-11-15): staff refund a tenant's payment online, all or part and never more than is left, from the lease's payments and its ledger's lines (Refund in the payment's menu), and an owner's from their Financials (Paid in online), once they confirm the amount; the payments partner refunds it through the keys or connected account the payment went through (the fake partner's at once in development and CI), and the books move only once it says the refund went through, once: the payment's prepaid rent first, then what it paid of the lease's charges, the most recent first, so they are owed again, never an owner's account below zero unless the company covers it; an owner's comes back out of their account. A refund made at the partner is booked the same way; one that failed moves nothing; the receipt, the ledger and an email to the tenant say so; what the books can't take yet waits on Banking."
+operations = [
+  "POST /api/payments/refunds",
+  "GET /api/payments/refunds/owners/{owner_id}",
+]
+browser = [
+  "features.spec.ts › staff refund a tenant's payment online in part from the lease's ledger and an owner's from their Financials, and the books move once the partner says it went through",
+]
+
+[[feature]]
 id = "autopay"
 statement = "Autopay (migration 0151, ADR 0009): a tenant sets up autopay of their lease, a fixed amount each month or the balance due up to an amount they set, and saves the bank account it pays from on the payments partner's page (the fake partner's in development and CI); from the next rent due day after that, the nightly run (or an admin's Run rent now) starts its payment once per due date, or records why none (a payment hold, nothing owed), emails the tenant before the bank is debited, and sends it to the partner once; the payment reaches the books as any payment online; the tenant or staff turn it off, and it stops by itself when the lease ends, the tenant leaves or two payments in a row don't go through."
 operations = [
@@ -1267,6 +1293,31 @@ operations = [
 ]
 browser = [
   "features.spec.ts › staff set the draw day and how owners and vendors are paid, keep the bank's ACH details, pay the draws the nightly run prepared with an ACH file and checks, and pay a bill by ACH file",
+]
+
+[[feature]]
+id = "payout-returns"
+statement = "A payout the bank returned or whose check is voided (docs/edge-cases.md P-115, P-116, P-121): from an owner's Financials, Pay owners' and Pay bills' lists of payouts and a bill's payments, staff record an ACH draw or bill payment the bank returned (the day and why, asked first naming the amount): its money comes back into the owner's balance, or for a bill into trust for the vendor, the bill owed again by that part, once; the owner's Payouts card and Pay owners say their last ACH came back until their bank account is changed, and Pay owners asks before paying them by ACH. A printed check is voided and reissued under the trust bank account's next number (no money moves; a run's check prints again under it) or voided alone (its money comes back). Each takes disburse and the account's signers."
+operations = [
+  "GET /api/payouts/sent",
+  "POST /api/payouts/draws/{transfer_id}/returned",
+  "POST /api/payouts/draws/{transfer_id}/void-check",
+  "POST /api/payouts/bill-payments/{transfer_id}/returned",
+  "POST /api/payouts/bill-payments/{transfer_id}/void-check",
+]
+browser = [
+  "features.spec.ts › staff record an owner's ACH draw the bank returned, void and reissue a check and print it, void it alone, and a vendor's ACH payment comes back owed again",
+]
+
+[[feature]]
+id = "statement-removals"
+statement = "Importing a bank statement asks first, saying the file's days, lines, money in and out and balances, and whether the file came in already or is out of turn (P-130); staff remove the latest statement, imported by mistake, from its row's menu, naming why and asked first, while none of its lines is matched and no approved month covers it: month-end leaves it out from then on, and the right file, or the same one, comes in after."
+operations = [
+  "POST /api/reconcile/statements/preview",
+  "POST /api/reconcile/statements/{statement_id}/remove",
+]
+browser = [
+  "features.spec.ts › staff see a statement's days, lines and balances before it comes in, remove one imported by mistake, and bring the file in again",
 ]
 
 [[feature]]
@@ -1406,11 +1457,12 @@ browser = [
 
 [[feature]]
 id = "payment-keys"
-statement = "A company's own Stripe keys (migration 20261104000800; the founder's review of 11/03, item 4, and his call of 11/04): an admin enters the secret key and the webhook's signing secret in Company setup; the server seals each under its PMS_DATA_KEY and only ever shows the secret key's last four and whether it is a test or a live key. The company's payments then go through its own Stripe account and its webhook reports to an address of its own, which records only its payments and still takes reports signed with keys it used before; removed, the server's partner (PMS_PAYMENTS) holds again. Keys that don't open on this server take no payment and never fall back. Staff who aren't admins see them and change nothing."
+statement = "A company's own Stripe keys (migration 20261104000800; the founder's review of 11/03, item 4, and his call of 11/04): an admin enters the secret key and the webhook's signing secret in Company setup; the server seals each under its PMS_DATA_KEY and only ever shows the secret key's last four and whether it is a test or a live key. The company's payments then go through its own Stripe account and its webhook reports to an address of its own, which records only its payments and still takes reports signed with keys it used before; removed, the server's partner (PMS_PAYMENTS) holds again. Keys that don't open on this server take no payment and never fall back. Staff who aren't admins see them and change nothing. With several operating trust bank accounts an admin says which one Stripe pays out to, and only its payments go through the keys (migration 20261116000600, docs/edge-cases.md P-034)."
 operations = [
   "GET /api/payments/keys",
   "POST /api/payments/keys",
   "POST /api/payments/keys/remove",
+  "POST /api/payments/keys/bank",
 ]
 browser = [
   "features.spec.ts › an admin enters the company's own Stripe keys in Company setup: only the last four show, and removing them goes back to the server's partner",
@@ -1418,12 +1470,15 @@ browser = [
 
 [[feature]]
 id = "stripe-connect"
-statement = "Stripe Connect for the hosted product (docs/adr/0014-stripe-connect.md, migration 20261114000100): an admin connects the company's own Stripe account from Company setup through Stripe's hosted onboarding (the fake Connect platform's page in development and CI), with no key pasted, and sees whether it takes payments and pays out and what Stripe still needs; once it takes charges, tenants pay by bank or card and owners add money by either through it, each a direct charge carrying Occupella's fee (a server setting, never below what a payment costs the platform); Stripe's fee and Occupella's leave trust from the company's fee account, never an owner's; staff choose who pays the card fee (the tenant only by credit card, capped at 3% or the state's cap, never where the state bans a surcharge and never on autopay); a tenant's autopay saves a card or a bank account; a card dispute is recorded as a return with its fee from the company, and one the company wins puts the payment back; the admin disconnects it."
+statement = "Stripe Connect for the hosted product (docs/adr/0014-stripe-connect.md, migrations 20261114000100 and 20261116000600): an admin connects a Stripe account of the company's own for each operating trust bank account, from that account's page (Payments online; Company setup lists each), its own last four on file, through Stripe's hosted onboarding (the fake Connect platform's page in development and CI), with no key pasted, and sees whether it takes payments and pays out and what Stripe still needs; while Stripe pays out to another bank account than the trust account (as Stripe says, or as an admin confirms from the Stripe dashboard where Stripe shows the platform nothing), or that isn't known, it takes no payment online and the page, Company setup and an admin's Dashboard say so (P-169); once it takes charges and pays out there, tenants pay by bank or card and owners add money by either through the Stripe account of the trust account their money goes to (P-034), each a direct charge carrying Occupella's fee (a server setting, never below what a payment costs the platform); Stripe's fee and Occupella's leave trust from the company's fee account, never an owner's; staff choose who pays the card fee (the tenant only by credit card, capped at 3% or the state's cap, never where the state bans a surcharge and never on autopay); a tenant's autopay saves a card or a bank account; a card dispute is recorded as a return with its fee from the company, and one the company wins puts the payment back; the admin disconnects it."
 operations = [
   "GET /api/payments/connect",
-  "POST /api/payments/connect/start",
-  "POST /api/payments/connect/refresh",
-  "POST /api/payments/connect/disconnect",
+  "GET /api/payments/connect/banks/{bank_id}",
+  "POST /api/payments/connect/banks/{bank_id}/start",
+  "POST /api/payments/connect/banks/{bank_id}/refresh",
+  "POST /api/payments/connect/banks/{bank_id}/last-four",
+  "POST /api/payments/connect/banks/{bank_id}/payout-bank",
+  "POST /api/payments/connect/banks/{bank_id}/disconnect",
   "POST /api/payments/connect/card-fees",
   "GET /api/payments/connect/leases/{lease_id}",
   "POST /api/payments/connect/leases/{lease_id}/checkout",
@@ -1438,7 +1493,7 @@ operations = [
   "POST /api/payments/connect/fake/autopay/{autopay_id}",
 ]
 browser = [
-  "features.spec.ts › an admin connects the company's Stripe account through Stripe Connect; a tenant pays by card, the card fee on top, and a dispute the company wins puts it back; autopay saves a card; an owner adds money by card; the admin disconnects",
+  "features.spec.ts › an admin connects the trust account's own Stripe account through Stripe Connect, payments waiting while Stripe pays out elsewhere; a tenant pays by card, the card fee on top, and a dispute the company wins puts it back; autopay saves a card; an owner adds money by card; the admin disconnects",
 ]
 
 [[feature]]
@@ -1452,4 +1507,26 @@ operations = [
 ]
 browser = [
   "features.spec.ts › a tenant turns two-step sign-in on from their Profile, turns it off with a code, sets it up again and signs in with its code; an owner's Profile offers it too",
+]
+
+[[feature]]
+id = "company-fees-back"
+statement = "When a lease ends early after its tenant paid in full a monthly fee the company keeps, the company gives back the fee's days after the end from its fee account as the tenant's prepaid rent, and the owner's rent stays whole (docs/edge-cases.md M-153). Once the company took its fees out of trust, it waits: the lease's page says what the company owes back and what it must deposit of its own money first, and staff give it back there after confirming the amount; the lease's ledger shows the fee given back."
+operations = [
+  "GET /api/rent/leases/{lease_id}/company-fees-back",
+  "POST /api/rent/leases/{lease_id}/company-fees-back",
+]
+browser = [
+  "features.spec.ts › the company gives back what it kept of a fee past a lease's early end, its own money first once its fees left trust",
+]
+
+[[feature]]
+id = "commercial-leases"
+statement = "Commercial leases and the day a deposit is due back (the founder, 11/15; migration 20261116000300; D-129): staff set a property's use, residential or commercial, from a day on its page, and a commercial lease's own deposit return days on its page or as the lease is added; its deposit is then due back those days after its last day. A residential lease keeps the strictest rule found (14 days, 10 owing nothing), counted from the day its tenants actually left: the earliest of its last day, the day staff enter at Move-out's end and its notice's day once past. Move-outs, the Dashboard and the deposit statement say the day and how it was counted."
+operations = [
+  "POST /api/properties/{property_id}/use",
+  "POST /api/leases/{lease_id}/deposit-return-days",
+]
+browser = [
+  "features.spec.ts › staff make a property commercial with a lease's own deposit return days, and a residential deposit counts from the day its tenants left",
 ]

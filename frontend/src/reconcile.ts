@@ -11,7 +11,39 @@ export type StatementRow = {
   lines: number;
   source: "csv" | "ofx";
   imported_at: string;
+  // Staff may remove it: the latest statement, none of its lines matched, in no approved period
+  // (migration 20261116000410).
+  removable?: boolean;
 };
+// What a statement's file would bring in, before it goes in (P-130).
+export type StatementPreview = {
+  first_day: string;
+  last_day: string;
+  lines: number;
+  opening_balance: string;
+  closing_balance: string;
+  money_in: string;
+  money_out: string;
+  follows: string | null;
+  in_order: boolean;
+  imported_already: boolean;
+};
+
+// The question Import statement asks first: the file's days, lines and balances, and what looks
+// wrong about it (the same file again, or not the day after the last statement).
+export function previewQuestion(seen: StatementPreview): string {
+  const lines = `${seen.lines} line${seen.lines === 1 ? "" : "s"}`;
+  const parts = [
+    `Import ${lines}, ${usDate(seen.first_day)} to ${usDate(seen.last_day)}:`
+    + ` opens at ${money(seen.opening_balance)}, ${money(seen.money_in)} in, ${money(seen.money_out)} out,`
+    + ` closes at ${money(seen.closing_balance)}?`,
+  ];
+  if (seen.imported_already) parts.push("This file was imported already.");
+  if (!seen.in_order && seen.follows) {
+    parts.push(`The last statement ends ${usDate(seen.follows)}: the next one starts the day after, at its closing balance.`);
+  }
+  return parts.join(" ");
+}
 export type Approved = {
   id: string;
   period_start: string;

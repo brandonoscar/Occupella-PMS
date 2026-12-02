@@ -1,5 +1,6 @@
 // Tenants, owners and contact details as the API sends them (src/pms/api/directory.py), and how
 // they read.
+import type { TenantLogin } from "./logins";
 import type { OwnerMoney } from "./payables";
 import type { LeaseLine, Portal, Ref } from "./rentals";
 
@@ -52,6 +53,8 @@ export type Tenant = {
   login_email: string | null;
   // Renting at other properties too (migration 0105): their records there; `first` signs in.
   same_person: { id: string; property: Ref; first: boolean }[];
+  // Every portal login of theirs: a company signs in with several, each its own email.
+  logins?: TenantLogin[];
 };
 
 export type OwnerRow = {

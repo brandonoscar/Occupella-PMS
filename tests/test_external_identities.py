@@ -209,6 +209,23 @@ def test_an_admin_the_host_signs_in_is_told_what_failed(conn, app_conn):
 
 # --- every query that asks whether a login signs in -----------------------------------------
 
+
+def test_a_login_in_use_counts_a_hosts_sign_in(conn, app_conn):
+    """The portal pages ask trust_login_in_use (migration 20261116000500) whether a login signs
+    in: a host's link counts, with no password."""
+    company = make_pmc(conn)
+    owner = company.owners[0].owner_id
+    made = accounts.create_invite(conn, company.pmc_id, "owner", owner, email_for("owner"), None)
+    conn.execute(
+        "INSERT INTO trust_external_identities (pmc_id, login_id, issuer, subject)"
+        " VALUES (%s, %s, %s, 'owner-1')",
+        (company.pmc_id, made.login_id, ISSUER),
+    )
+    for name in ("src/pms/api/rentals.py", "src/pms/api/directory.py"):
+        assert "trust_login_in_use" in (ROOT / name).read_text(encoding="utf-8")
+    assert app_conn.execute("SELECT trust_login_in_use(%s)", (made.login_id,)).fetchone() == (True,)
+
+
 # The password code itself, and the export that leaves the secrets out.
 PASSWORD_CODE = {"src/pms/accounts.py", "src/pms/exports.py"}
 
@@ -234,8 +251,6 @@ def test_every_query_that_reads_a_password_counts_a_hosts_sign_in_too():
     # A scan that finds nothing is a claim to check: these read it today.
     assert {name for name, _, _ in found} >= {
         "src/pms/api/people.py",
-        "src/pms/api/rentals.py",
-        "src/pms/api/directory.py",
         "src/pms/api/maintenance.py",
         "src/pms/email.py",
     }

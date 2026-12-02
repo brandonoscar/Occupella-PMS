@@ -50,6 +50,9 @@ class Statement:
     # The receipts, then the move-out photos, in the order the letter names them.
     files: tuple[File, ...] = field(default_factory=tuple)
     photos: int = 0
+    # When the deposit was due back and how that was counted (src/pms/api/moveout.py,
+    # returned_deadline; D-129), printed under the figures.
+    due: str | None = None
 
 
 def dollars(amount: Decimal) -> str:
@@ -108,6 +111,9 @@ def _letter(statement: Statement, generated: datetime) -> bytes:
             pdf.set_xy(pdf.l_margin + width, y)
             pdf.cell(90, 14, dollars(amount), align="R")
         pdf.set_xy(pdf.l_margin, max(bottom, y + 14))
+    if statement.due:
+        pdf.ln(6)
+        pdf.multi_cell(0, 14, pdf_fonts.printable(statement.due), new_x="LMARGIN", new_y="NEXT")
     pdf.ln(10)
     pdf.set_font(pdf_fonts.FAMILY, style="B", size=11)
     pdf.multi_cell(0, 15, "Receipts and invoices", new_x="LMARGIN", new_y="NEXT")

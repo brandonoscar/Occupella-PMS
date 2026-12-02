@@ -15,6 +15,7 @@ and the move-out photos (src/pms/deposit_statement.py), downloaded or emailed.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Annotated, Any, Literal
@@ -28,6 +29,15 @@ from pms import deposit_statement, exports, notice_letters, notices
 from pms.api import company, directory, documents, rent
 from pms.api.deps import Conn, Staff, refusal
 from pms.api.owner_held import OwnerHeld, held_by_owner
+from pms.deposit_deadline import (
+    NOTHING_KEPT_WITHIN,
+    Terms,
+    Use,
+    left_on,
+    return_by,
+    rule_of,
+    terms_of,
+)
 
 router = APIRouter(prefix="/api/move-out")
 
@@ -123,32 +133,52 @@ class MoveOut(BaseModel):
     owner_accounts: list[OwnerAccount]
     settled: Settled | None
     # The day the deposit and its statement are due back (return_by); none before the lease has
-    # a last day, or once it was returned.
+    # a last day, or once it was returned. How it was counted (D-129): the property's use on the
+    # lease's last day, a commercial lease's own return days, the day staff recorded the tenants
+    # left, the day it counts from and the rule in words.
     return_by: date | None = None
+    use: Use = "residential"
+    return_days: int | None = None
+    vacated_on: date | None = None
+    left_on: date | None = None
+    return_rule: str | None = None
     fees: list[Fee] = []
     # Its tenants' deposits the owner holds, outside trust (migration 20261106000241): the owner
     # returns them, and staff record what the owner returned and kept.
     owner_held: list[OwnerHeld] = []
 
 
-# The strictest deadlines found (docs/law.md): a deposit and its itemized statement within 14
-# days of the tenancy's end (Hawaii, New York), within 10 while nothing is to be kept (Montana).
-RETURN_WITHIN = timedelta(days=14)
-NOTHING_KEPT_WITHIN = timedelta(days=10)
+@dataclass(frozen=True)
+class Deadline:
+    terms: Terms
+    left_on: date | None
+    return_by: date | None
+    rule: str | None
 
 
-def return_by(ends_on: date | None, owes: Decimal) -> date | None:
-    """The day a lease's deposit is due back by the strictest deadline found, counted from its
-    last day: none until it has one. `owes` is what it owes of the charges made by the tenth day
-    after it (owing_in_time), so a fee charged once the ten days had run out never moves a
-    deadline already missed to fourteen (docs/edge-cases.md D-128)."""
-    if ends_on is None:
-        return None
-    return ends_on + (RETURN_WITHIN if owes > 0 else NOTHING_KEPT_WITHIN)
+def deadline_of(
+    conn: psycopg.Connection[Any],
+    pmc_id: UUID,
+    lease_id: UUID,
+    ends_on: date | None,
+    owes_now: Decimal,
+    day: date,
+) -> Deadline:
+    """A lease's deposit deadline on a day: `owes_now` is what it and the leases its tenants
+    moved from owe now; only what was charged by the tenth day after it was left counts."""
+    terms = terms_of(conn, pmc_id, lease_id, day)
+    start = left_on(ends_on, terms, day)
+    owes = owing_in_time(conn, pmc_id, lease_id, start) if owes_now > 0 else owes_now
+    return Deadline(
+        terms=terms,
+        left_on=start,
+        return_by=return_by(ends_on, owes, terms, day),
+        rule=rule_of(ends_on, owes, terms, day),
+    )
 
 
 # What a lease, and the leases its tenants moved from, still owe of the charges made (the
-# company's day each was charged) by a day: the tenth after its last day, when the ten days
+# company's day each was charged) by a day: the tenth after it was left, when the ten days
 # nothing kept allows run out (D-128).
 OWING_IN_TIME = """
 SELECT coalesce(sum(o.open), 0)
@@ -161,14 +191,14 @@ WHERE o.open > 0 AND trust_pmc_day(c.pmc_id, c.created_at) <= %(by)s
 
 
 def owing_in_time(
-    conn: psycopg.Connection[Any], pmc_id: UUID, lease_id: UUID, ends_on: date | None
+    conn: psycopg.Connection[Any], pmc_id: UUID, lease_id: UUID, left: date | None
 ) -> Decimal:
-    """What the lease owes now of what was charged by the tenth day after its last day: a fee
+    """What the lease owes now of what was charged by the tenth day after it was left: a fee
     charged after that keeps nothing it could have kept in time (D-128)."""
-    if ends_on is None:
+    if left is None:
         return Decimal(0)
     row = conn.execute(
-        OWING_IN_TIME, {"pmc": pmc_id, "lease": lease_id, "by": ends_on + NOTHING_KEPT_WITHIN}
+        OWING_IN_TIME, {"pmc": pmc_id, "lease": lease_id, "by": left + NOTHING_KEPT_WITHIN}
     ).fetchone()
     return Decimal(0) if row is None else Decimal(row[0])
 
@@ -196,7 +226,7 @@ CROSS JOIN LATERAL (
     JOIN pgledger_accounts AS b ON b.id = a.ledger_account_id
     WHERE lt.lease_id = l.id
 ) AS h
-WHERE l.pmc_id = %(pmc)s AND l.ends_on < %(day)s AND h.held + h.prepaid > 0
+WHERE l.pmc_id = %(pmc)s AND l.ends_on IS NOT NULL AND h.held + h.prepaid > 0
   AND NOT EXISTS (SELECT 1 FROM trust_deposit_returns AS r WHERE r.lease_id = l.id)
   AND NOT EXISTS (SELECT 1 FROM trust_lease_transfers AS t WHERE t.from_lease_id = l.id)
   AND NOT EXISTS (SELECT 1 FROM trust_lease_offers AS o
@@ -225,14 +255,18 @@ def standing_of(due: date, day: date) -> str:
 
 
 def due_back(conn: psycopg.Connection[Any], pmc_id: UUID, day: date) -> list[DueBack]:
-    """Each lease whose last day has passed and whose deposits are still held, soonest due
-    first, with the day they are due back by the strictest deadline found."""
+    """Each lease its tenants have left (its last day passed, or for a residential lease the
+    day they vacated) whose deposits are still held, soonest due first, with the day they are
+    due back (D-129)."""
     found = []
     for lease, prop, unit, ends, tenants, owes, held in conn.execute(
         DUE_BACK, {"pmc": pmc_id, "day": day}
     ).fetchall():
-        due = return_by(ends, owing_in_time(conn, pmc_id, lease, ends) if owes > 0 else owes)
-        assert due is not None
+        deadline = deadline_of(conn, pmc_id, lease, ends, owes, day)
+        due = deadline.return_by
+        assert due is not None and deadline.left_on is not None
+        if deadline.left_on >= day:
+            continue  # not left yet
         found.append(
             DueBack(
                 lease_id=lease,
@@ -350,7 +384,8 @@ def move_outs(session: Staff, conn: Conn) -> list[MoveOut]:
     lease ending (its last day set) that holds none, until 90 days after its last day, and every
     ended lease with a deposit the owner holds that staff haven't settled."""
     found = []
-    since = rent.today(conn, session.pmc_id) - RECENT
+    day = rent.today(conn, session.pmc_id)
+    since = day - RECENT
     owners_hold = held_by_owner(conn, session.pmc_id)
     for row in conn.execute(LEASES, (session.pmc_id,)).fetchall():
         (
@@ -378,6 +413,8 @@ def move_outs(session: Staff, conn: Conn) -> list[MoveOut]:
             continue
         earlier = conn.execute(MOVED_FROM, (lease,)).fetchall()
         carried = sum((owing for _, _, owing in earlier), Decimal(0))
+        deadline = deadline_of(conn, session.pmc_id, lease, ends, owed + carried, day)
+        open_now = done[0] is None
         found.append(
             MoveOut(
                 lease_id=lease,
@@ -411,14 +448,12 @@ def move_outs(session: Staff, conn: Conn) -> list[MoveOut]:
                     prepaid_used=cents(done[4]),
                     prepaid_returned=cents(done[5]),
                 ),
-                return_by=None
-                if done[0] is not None
-                else return_by(
-                    ends,
-                    owing_in_time(conn, session.pmc_id, lease, ends)
-                    if owed + carried > 0
-                    else owed + carried,
-                ),
+                return_by=deadline.return_by if open_now else None,
+                use=deadline.terms.use,
+                return_days=deadline.terms.return_days,
+                vacated_on=deadline.terms.vacated_on,
+                left_on=deadline.left_on,
+                return_rule=deadline.rule if open_now else None,
                 fees=fees_of(conn, lease, ends),
                 owner_held=owners_hold.get(lease, []),
             )
@@ -434,6 +469,30 @@ class End(BaseModel):
     # Charge the lease-break fee (due on the new last day) as a lease with an end date ends
     # before it.
     break_fee: bool = False
+    # The day the tenants actually left, when staff know it: a residential lease's deposit
+    # deadline counts from it when it comes before the last day (D-129).
+    vacated_on: date | None = None
+
+
+def note_vacated(conn: psycopg.Connection[Any], pmc_id: UUID, lease_id: UUID, on: date) -> None:
+    """Records the day a lease's tenants left (the latest holds); the same day again writes
+    nothing. The database refuses a day before the lease or after the company's today."""
+    latest = conn.execute(
+        "SELECT vacated_on FROM trust_lease_vacate_days WHERE pmc_id = %s AND lease_id = %s"
+        " ORDER BY created_at DESC, id DESC LIMIT 1",
+        (pmc_id, lease_id),
+    ).fetchone()
+    if latest is not None and latest[0] == on:
+        return
+    try:
+        with conn.transaction():
+            conn.execute(
+                "INSERT INTO trust_lease_vacate_days (pmc_id, lease_id, vacated_on)"
+                " VALUES (%s, %s, %s)",
+                (pmc_id, lease_id, on),
+            )
+    except psycopg.errors.CheckViolation as refused:
+        raise HTTPException(422, refusal(refused)) from None
 
 
 class BreakFee(BaseModel):
@@ -499,6 +558,8 @@ def end(session: Staff, conn: Conn, lease_id: UUID, body: End) -> None:
     )
     if returned(conn, session.pmc_id, lease_id):
         raise HTTPException(409, "the deposit was returned; the lease's days stay as they were")
+    if body.vacated_on is not None:
+        note_vacated(conn, session.pmc_id, lease_id, body.vacated_on)
     fee = None
     if body.break_fee:
         charged = conn.execute(
@@ -868,6 +929,37 @@ ORDER BY d.created_at, d.id
 """
 
 
+# What the deposits kept of the charges made by a day (the company's day each was charged): once
+# returned, the deposit was due back in 14 days when they kept something charged in time, else 10
+# (D-128).
+KEPT_IN_TIME = """
+SELECT coalesce(sum(x.amount), 0)
+FROM trust_deposit_return_lines AS x
+JOIN trust_charges AS c ON c.id = x.charge_id
+WHERE x.lease_id = %(lease)s AND trust_pmc_day(c.pmc_id, c.created_at) <= %(by)s
+"""
+
+
+def returned_deadline(
+    conn: psycopg.Connection[Any], pmc_id: UUID, lease_id: UUID, day: date
+) -> str:
+    """When a returned deposit was due back and how that was counted, for its statement: "Due
+    back by 11/15/2026: 14 days after 11/01/2026, the day the tenants left." A deposit is
+    returned only once its lease has a last day that has passed."""
+    row = conn.execute("SELECT ends_on FROM trust_leases WHERE id = %s", (lease_id,)).fetchone()
+    assert row is not None  # the caller found the lease
+    terms = terms_of(conn, pmc_id, lease_id, day)
+    start = left_on(row[0], terms, day)
+    assert start is not None
+    kept = conn.execute(
+        KEPT_IN_TIME, {"lease": lease_id, "by": start + NOTHING_KEPT_WITHIN}
+    ).fetchone()
+    assert kept is not None
+    due = return_by(row[0], Decimal(kept[0]), terms, day)
+    assert due is not None
+    return f"Due back by {notice_letters.us(due)}: {rule_of(row[0], Decimal(kept[0]), terms, day)}."
+
+
 def statement_of(
     conn: psycopg.Connection[Any], pmc_id: UUID, lease_id: UUID, tenant_id: UUID
 ) -> deposit_statement.Statement:
@@ -907,10 +999,12 @@ def statement_of(
         deposit_statement.File(title, content_type, bytes(content))
         for title, content_type, content in conn.execute(PHOTOS, (lease_id,)).fetchall()
     ]
+    day = rent.today(conn, pmc_id)
     return deposit_statement.Statement(
         company=company.name_of(conn, pmc_id),
         street=company.street_of(conn, pmc_id),
-        dated_on=rent.today(conn, pmc_id),
+        dated_on=day,
+        due=returned_deadline(conn, pmc_id, lease_id, day),
         to_name=named[0],
         to_address=address,
         lines=tuple(

@@ -987,6 +987,9 @@ class NewLease(BaseModel):
     tenant_ids: list[UUID] = Field(min_length=1, max_length=6)
     # The day of the month its rent is due, from its first month (migration 0081).
     rent_due_day: Annotated[int, Field(ge=1, le=28)] = 1
+    # A commercial lease's own deposit return days, as its terms set them (migration
+    # 20261116000300, D-129): its deposit is due back that many days after its last day.
+    deposit_return_days: Annotated[int, Field(ge=0, le=365)] | None = None
 
 
 @router.post("/leases", status_code=201)
@@ -1017,5 +1020,11 @@ def add_lease(session: Staff, conn: Conn, new: NewLease) -> Created:
             "INSERT INTO trust_rent_due_days (pmc_id, lease_id, starts_on, due_day)"
             " VALUES (%s, %s, %s, %s)",
             (session.pmc_id, lease, new.starts_on.replace(day=1), new.rent_due_day),
+        )
+    if new.deposit_return_days is not None:
+        conn.execute(
+            "INSERT INTO trust_lease_deposit_return_days (pmc_id, lease_id, return_days)"
+            " VALUES (%s, %s, %s)",
+            (session.pmc_id, lease, new.deposit_return_days),
         )
     return Created(id=lease)

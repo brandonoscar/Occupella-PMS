@@ -141,6 +141,7 @@ def test_a_tenant_sees_their_leases_with_what_they_owe(client, conn, app_conn, h
             "files": [],
             # Nobody on it gave notice to move out.
             "move_out_notice": None,
+            "left_on": None,
         },
         {
             "lease_id": str(home.old_lease),
@@ -165,6 +166,7 @@ def test_a_tenant_sees_their_leases_with_what_they_owe(client, conn, app_conn, h
             "payments": [],
             "files": [],
             "move_out_notice": None,
+            "left_on": None,
         },
     ]
 

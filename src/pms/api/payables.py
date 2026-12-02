@@ -172,9 +172,8 @@ WITH listed AS (
            (SELECT (t.event_at AT TIME ZONE 'UTC')::date FROM trust_bill_payments AS s
             JOIN pgledger_transfers AS t ON t.id = s.transfer_id
             WHERE s.bill_id = b.id AND s.step = 'set_aside') AS aside_on,
-           coalesce((SELECT sum(t.amount) FROM trust_bill_payments AS s
-                     JOIN pgledger_transfers AS t ON t.id = s.transfer_id
-                     WHERE s.bill_id = b.id AND s.step = 'paid'), 0) AS paid,
+           -- Less a payment whose money came back (migration 20261116000400).
+           trust_bill_paid(b.id) AS paid,
            mk.amount AS markup, mk.percent AS markup_percent, sh.shared_bill_id,
            h.held, h.short, h.needed
     FROM trust_bills AS b
@@ -430,6 +429,11 @@ class BillPayment(BaseModel):
     transfer_id: str
     # The day of the bank statement line matched to it, once one is.
     cleared_on: date | None
+    # Its money came back (returned by the bank, or its check voided and not reissued): the bill
+    # is owed again by it. And the checks of it voided, each maybe reissued (migration
+    # 20261116000400); check_number is the one its check carries today.
+    came_back: payouts.CameBack | None = None
+    voided_checks: list[payouts.VoidedCheck] = []
 
 
 class AskOwner(BaseModel):
@@ -490,8 +494,10 @@ def bill_emails(conn: psycopg.Connection[Any], kind: str, bill_id: UUID) -> list
     ]
 
 
-def payments_of(conn: psycopg.Connection[Any], bill_id: UUID) -> list[BillPayment]:
-    """A bill's payments, in order, each with how it went and when the bank showed it."""
+def payments_of(conn: psycopg.Connection[Any], pmc_id: UUID, bill_id: UUID) -> list[BillPayment]:
+    """A bill's payments, in order, each with how it went, when the bank showed it and whether
+    its money came back."""
+    sent = {s.transfer_id: s for s in payouts.sent_of(conn, pmc_id, kind="bills", bill=bill_id)}
     return [
         BillPayment(
             part=part,
@@ -501,10 +507,12 @@ def payments_of(conn: psycopg.Connection[Any], bill_id: UUID) -> list[BillPaymen
             check_number=number,
             transfer_id=transfer,
             cleared_on=cleared,
+            came_back=sent[transfer].came_back if transfer in sent else None,
+            voided_checks=sent[transfer].voided_checks if transfer in sent else [],
         )
         for part, on, amount, method, number, transfer, cleared in conn.execute(
             "SELECT s.part, (t.event_at AT TIME ZONE 'UTC')::date, t.amount, m.method,"
-            " m.check_number, s.transfer_id,"
+            " trust_payout_check_number(s.transfer_id), s.transfer_id,"
             " (SELECT min(l.posted_on) FROM trust_bank_match_transfers AS mt"
             "  JOIN trust_bank_match_lines AS ml ON ml.match_id = mt.match_id"
             "  JOIN trust_bank_statement_lines AS l ON l.id = ml.line_id"
@@ -584,7 +592,7 @@ def bill_page(session: Staff, conn: Conn, bill_id: UUID) -> BillPage:
     approval = bill_emails(conn, "bill_approval", bill_id)
     sent = approval[0] if approval else None
     asks = bill_emails(conn, "bill_funds_needed", bill_id)
-    payments = payments_of(conn, bill_id)
+    payments = payments_of(conn, session.pmc_id, bill_id)
     return BillPage(
         bill=bill,
         shared=None if bill.shared_bill_id is None else shared_of(conn, session.pmc_id, bill),
@@ -718,17 +726,49 @@ def history_of(
                     " into the company's fees",
                 )
             )
+    # Paid and come back, in the order they happened, each saying what was left to pay then.
+    moves = sorted(
+        [(payment.on, 0, payment.part, Decimal(payment.amount), payment) for payment in payments]
+        + [
+            (payment.came_back.on, 1, payment.part, -Decimal(payment.amount), payment)
+            for payment in payments
+            if payment.came_back is not None
+        ],
+        key=lambda move: move[:3],
+    )
     paid = Decimal(0)
-    for payment in payments:
-        paid += Decimal(payment.amount)
+    for on, back, _, change, payment in moves:
+        paid += change
+        left = Decimal(bill.amount) - paid
         how = ""
         if payment.method is not None:
             how = f" by {HOW[payment.method]}"
             if payment.check_number is not None:
                 how += f" {payment.check_number}"
-        left = Decimal(bill.amount) - paid
+        if back:
+            came = payment.came_back
+            assert came is not None
+            events.append(
+                BillEvent(
+                    on=on,
+                    what=f"{dollars(payment.amount)} came back into trust"
+                    + (" (returned by the bank)" if came.cause == "bank return" else "")
+                    + f": {came.reason}. Recorded by {came.recorded_by}; "
+                    f"{dollars(str(left))} left to pay",
+                )
+            )
+            continue
         rest = f"; {dollars(str(left))} left to pay" if left > 0 else ""
-        events.append(BillEvent(on=payment.on, what=f"Paid {dollars(payment.amount)}{how}{rest}"))
+        events.append(BillEvent(on=on, what=f"Paid {dollars(payment.amount)}{how}{rest}"))
+        for voided in payment.voided_checks:
+            then = f" {voided.number}" if voided.number else ""
+            events.append(
+                BillEvent(
+                    on=voided.on,
+                    what=f"Check{then} voided by {voided.recorded_by}: {voided.reason}"
+                    + (f"; reissued as check {voided.reissued_as}" if voided.reissued_as else ""),
+                )
+            )
         if payment.cleared_on is not None:
             events.append(
                 BillEvent(
@@ -1715,10 +1755,14 @@ class OwnerMoney(BaseModel):
     property_id: UUID
     property: str
     bank_account: str
+    # The trust bank account it is held in (unapplied cash there may become the owner's, migration
+    # 20261116000210).
+    bank_account_id: UUID
     balance: str
     reserve: str
     unpaid_bills: str
-    # What a draw may take today: the balance less the reserve and unpaid bills, at least 0.
+    # What a draw may take today: the balance less the reserve, the unpaid bills and what it owes
+    # the company back (owed_to_company; migration 20261116000200), at least 0.
     available: str
     has_agreement: bool
     # How the owner is paid (a check unless they chose ACH; src/pms/api/payouts.py), and whether
@@ -1728,6 +1772,9 @@ class OwnerMoney(BaseModel):
     # What the account owes the company back: its cover of a shortfall when a payment bounced
     # (docs/edge-cases.md M-060), less what was repaid.
     owed_to_company: str = "0.00"
+    # The owner's last ACH draw the bank returned, until their bank account or way of being paid
+    # is recorded again: Pay owners asks staff to check it before paying by ACH (P-115).
+    ach_returned: payouts.AchReturned | None = None
 
 
 OWNERS = """
@@ -1754,7 +1801,8 @@ SELECT a.ledger_account_id, o.id, o.display_name, p.id, p.display_name, b.displa
                WHERE k.pmc_id = a.pmc_id AND k.owner_id = o.id),
        -- What the company covered of the account's shortfall when a payment bounced, not yet
        -- paid back (migration 20261115000100).
-       trust_company_advance_owed(a.ledger_account_id)
+       trust_company_advance_owed(a.ledger_account_id),
+       a.bank_account_id
 FROM trust_ledger_accounts AS a
 JOIN trust_owners AS o ON o.id = a.owner_id
 JOIN trust_properties AS p ON p.id = a.property_id
@@ -1806,6 +1854,7 @@ def owner_money(
             **scope.params(group, property_id),
         },
     ).fetchall()
+    returned = payouts.ach_returned(conn, pmc, sorted({row[1] for row in rows}, key=str))
     return [
         OwnerMoney(
             account=row[0],
@@ -1817,11 +1866,13 @@ def owner_money(
             balance=cents(row[6]),
             reserve=cents(row[7]),
             unpaid_bills=cents(row[8]),
-            available=cents(max(row[6] - row[7] - row[8], Decimal(0))),
+            available=cents(max(row[6] - row[7] - row[8] - row[12], Decimal(0))),
             has_agreement=row[9],
             payout_method=row[10],
             bank_on_file=row[11],
             owed_to_company=cents(row[12]),
+            bank_account_id=row[13],
+            ach_returned=returned.get(row[1]),
         )
         for row in rows
     ]
@@ -2161,6 +2212,9 @@ class PayOwners(BaseModel):
     output: Output = "record"
     # The draws the nightly run prepared on the draw day, when these approve them.
     draw_run_id: UUID | None = None
+    # Staff checked the bank account of each owner paid by ACH whose last ACH draw came back
+    # (P-115); without it such a draw is refused, saying whose.
+    bank_checked: bool = False
 
 
 class OwnerPaid(BaseModel):
@@ -2176,12 +2230,12 @@ class OwnerPaid(BaseModel):
 @router.post("/draws/batch", status_code=201)
 def pay_owners(session: Staff, conn: Conn, run: PayOwners) -> list[OwnerPaid]:
     """Pay owners (Buildium's owner draw): a draw from each property account chosen, each at
-    most what it has available (the balance less the reserve and unpaid bills), all of them or
-    none, each recorded with how it was sent. Sent again, it pays nothing twice. A refusal
-    names the owner and property it is about. With output "file", the PMS writes their files
-    too: an ACH file for those paid by ACH, checks for those paid by check (one to each owner,
-    numbered on from the account's next). Paying the draws prepared on the draw day approves
-    them."""
+    most what it has available (the balance less the reserve, unpaid bills and what it owes the
+    company back), all of them or none, each recorded with how it was sent. Sent again, it pays
+    nothing twice. A refusal names the owner and property it is about. With output "file", the
+    PMS writes their files too: an ACH file for those paid by ACH, checks for those paid by check
+    (one to each owner, numbered on from the account's next). Paying the draws prepared on the
+    draw day approves them."""
     not_after_today(conn, session.pmc_id, run.on)
     chosen = [payout.account for payout in run.payouts]
     if len(set(chosen)) != len(chosen):
@@ -2210,6 +2264,18 @@ def pay_owners(session: Staff, conn: Conn, run: PayOwners) -> list[OwnerPaid]:
         )
         for payout in run.payouts
     }
+    returned = payouts.ach_returned(
+        conn, session.pmc_id, sorted({p.owner_id for p in planned.values() if p.owner_id}, key=str)
+    )
+    flagged = sorted(
+        {p.name for p in planned.values() if p.method == "EFT" and p.owner_id in returned}
+    )
+    if flagged and not run.bank_checked:
+        raise HTTPException(
+            409,
+            f"{', '.join(flagged)}'s last ACH draw came back from the bank: check their bank"
+            " account before paying them by ACH again",
+        )
     numbers: dict[Any, str] = {}
     if run.output == "file":
         payouts.ready(conn, session.pmc_id, list(planned.values()))

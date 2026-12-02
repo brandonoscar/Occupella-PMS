@@ -19,7 +19,7 @@ type Addressee = { name: string; to: string | null };
 export type EmailLine = {
   id: string;
   kind:
-    | "message" | "invite" | "password_reset" | "bill_approval"
+    | "message" | "invite" | "password_reset" | "password_changed" | "bill_approval"
     | "rent_reminder" | "late_notice" | "owner_statement" | "work_order" | "adverse_action"
     | "payment_receipt" | "reserve_low" | "autopay_payment" | "autopay_not_sent" | "autopay_stopped";
   to: string;
@@ -35,6 +35,7 @@ const KIND: Record<EmailLine["kind"], string> = {
   message: "Email",
   invite: "Portal invite",
   password_reset: "Password reset",
+  password_changed: "Password changed",
   bill_approval: "Bill waiting for approval",
   rent_reminder: "Rent reminder",
   late_notice: "Late fee notice",

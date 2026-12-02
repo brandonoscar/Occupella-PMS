@@ -2,6 +2,7 @@
 import type { JournalEntry } from "./journal";
 import { entryTotal } from "./journal";
 import type { Application } from "./leasing";
+import type { InviteRequest } from "./logins";
 import { money, usDate, usDatesIn } from "./money";
 import type { Offer } from "./offers";
 import type { Bill, CompanyFees } from "./payables";
@@ -27,6 +28,25 @@ export type Unreconciled = {
   // That preparation, for Approve on the Dashboard.
   prepared?: Prepared | null;
 };
+export type PayoutBank = {
+  bank_account_id: string;
+  bank_account: string;
+  standing: "doesn't match" | "unknown";
+  payout_last4: string | null;
+  bank_last4: string | null;
+};
+
+// "Stripe pays out to ••••9999, not this trust account (••••1111): no payments online until it does."
+function payoutBankLine(bank: PayoutBank): string {
+  if (bank.standing === "doesn't match") {
+    return `Stripe pays out to ••••${bank.payout_last4 ?? ""}, not this trust account (••••${bank.bank_last4 ?? ""}):`
+      + " no payments online until it does";
+  }
+  return bank.bank_last4 === null
+    ? "Record this trust account's last four: no payments online until Stripe is known to pay out to it"
+    : "Stripe hasn't said where it pays out: confirm it from your Stripe dashboard before payments go online";
+}
+
 export type Today = {
   on: string;
   late_rent: LateLease[];
@@ -58,7 +78,60 @@ export type Today = {
   rent_not_posted?: RentNotPosted | null;
   // Autopays stopped because the company's payments account changed (docs/edge-cases.md P-065).
   autopays_moved?: AutopayMoved[];
+  // To an admin: trust bank accounts whose Stripe account pays out elsewhere, or isn't known to
+  // pay out to them, so they take no payment online (docs/edge-cases.md P-169).
+  payout_banks?: PayoutBank[];
+  // Card disputes open for part of a payment: only that part came off the books (P-167).
+  part_disputes?: PartDispute[];
+  // Admins only: what the server itself needs. No good backup in over a day (H-031), proxies
+  // PMS_TRUSTED_PROXIES doesn't name (H-067), staff invites waiting for a second admin (U-015).
+  backup_stale?: BackupStale | null;
+  untrusted_proxies?: string[];
+  staff_invites_waiting?: InviteRequest[];
 };
+export type PartDispute = {
+  payment_id: string;
+  lease_id: string | null;
+  owner_id: string | null;
+  memo: string;
+  disputed: string;
+  paid: string;
+  opened_on: string;
+};
+export type BackupStale = { last_good_at: string | null; failed: string | null };
+export type ServerNote = { key: string; text: string; href?: string };
+
+// What the server needs of an admin, in words, each with where it is fixed.
+export function serverNotes(today: Today): ServerNote[] {
+  const notes: ServerNote[] = [];
+  const stale = today.backup_stale;
+  if (stale) {
+    notes.push({
+      key: "backup",
+      text: "The books haven't been backed up in over a day: "
+        + (stale.last_good_at ? `the last good backup finished ${usDate(stale.last_good_at.slice(0, 10))}.` : "no backup has worked yet.")
+        + (stale.failed ? ` The latest one said: ${stale.failed.replace(/\.?$/, ".")}` : "")
+        + " Whoever runs the server looks at the backup service's log (docker compose logs backup).",
+    });
+  }
+  for (const proxy of today.untrusted_proxies ?? []) {
+    notes.push({
+      key: `proxy ${proxy}`,
+      text: `Requests come through a proxy at ${proxy} that PMS_TRUSTED_PROXIES doesn't name, so every visitor`
+        + " behind it counts as that one address: one person's failed sign-ins lock out everyone. Whoever runs"
+        + " the server names it in PMS_TRUSTED_PROXIES and starts it again.",
+    });
+  }
+  for (const request of today.staff_invites_waiting ?? []) {
+    notes.push({
+      key: `invite ${request.id}`,
+      text: `${request.asked_by} asked to invite ${request.name} again: `
+        + (request.yours ? "another admin approves it on Logins." : "approve it on Logins."),
+      href: "/settings/logins",
+    });
+  }
+  return notes;
+}
 export type AutopayMoved = { lease_id: string; property: string; unit: string; tenant: string; stopped_on: string };
 type RentNotPosted = { last_posted_on: string | null; waiting_since: string };
 export type DraftWaiting = { id: string; what: string; key: string; made_at: string };
@@ -339,6 +412,20 @@ export function attentionRows(today: Today): AttentionRow[] {
         + " they were emailed to set it up again",
       due: moved.stopped_on,
       action: go("Open lease", `/leases/${moved.lease_id}`),
+    })),
+    ...(today.payout_banks ?? []).map((bank) => ({
+      key: `payout-bank:${bank.bank_account_id}`, what: "Payout bank doesn't match",
+      line: `${bank.bank_account} · ${payoutBankLine(bank)}`, due: on,
+      action: go("Open bank account", `/bank-accounts/${bank.bank_account_id}?tab=online`),
+    })),
+    ...(today.part_disputes ?? []).map((dispute) => ({
+      key: `part-dispute:${dispute.payment_id}`, what: "Dispute for part of a payment",
+      line: `${dispute.memo} · ${money(dispute.disputed)} of ${money(dispute.paid)} in dispute:`
+        + " only that part came off the books; the rest stays",
+      due: dispute.opened_on,
+      action: dispute.lease_id !== null
+        ? go("Open lease", `/leases/${dispute.lease_id}`)
+        : go("Open owner", `/owners/${dispute.owner_id ?? ""}`),
     })),
     ...(today.drafts_waiting ?? []).map((draft) => ({
       key: `draft:${draft.id}`, what: "Draft", line: `${draft.what} (from ${draft.key})`,

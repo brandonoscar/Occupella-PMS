@@ -1,8 +1,8 @@
 """A tenant's payment receipt (the founder's review, q029): one PDF per payment, for staff to print
 from the lease's ledger and for the tenant to download in the portal. It says who paid, for which
 home, the day, the amount and how it came, what it paid of each charge, what was held as prepaid
-rent, and, once it came back, that it bounced; signed with the company's name and address. It
-reads what was recorded and moves no money.
+rent, once it came back, that it bounced, and each refund of it; signed with the company's name
+and address. It reads what was recorded and moves no money.
 """
 
 from __future__ import annotations
@@ -77,6 +77,16 @@ JOIN trust_charges AS c ON c.id = cp.charge_id
 WHERE cp.transfer_id = ANY(%s)
 ORDER BY c.due_on, c.id
 """
+# A payment online's refunds in the books (migration 20261116000100), as each was booked.
+REFUNDED = """
+SELECT r.amount, o.happened_at
+FROM trust_refunds AS r
+JOIN trust_refund_outcomes AS o ON o.refund_id = r.id AND o.outcome = 'succeeded'
+WHERE r.pmc_id = %s AND 'payment/' || r.online_payment_id::text = %s
+  AND EXISTS (SELECT 1 FROM pgledger_transfers AS t
+              WHERE t.metadata ->> 'key' = 'refund/' || r.id::text)
+ORDER BY o.happened_at, r.id
+"""
 BOUNCED = """
 SELECT min(t.event_at)
 FROM pgledger_transfers AS t
@@ -122,6 +132,14 @@ def receipt_of(conn: psycopg.Connection[Any], pmc_id: UUID, transfer_id: str) ->
                 f"This payment came back unpaid on {us(came_back[0].astimezone(UTC).date())}.",
             )
         )
+    for amount, on in conn.execute(REFUNDED, (pmc_id, meta["key"])).fetchall():
+        lines.append(
+            (
+                "Refunded",
+                f"{dollars(Decimal(amount))} on {us(on.astimezone(UTC).date())}, back the way it"
+                " was paid.",
+            )
+        )
     found = company.profile(conn, pmc_id)
     address = company.address_of(found)
     by = company.name_of(conn, pmc_id)
@@ -157,11 +175,23 @@ def tenant_receipt(session: Tenant, conn: Conn, transfer_id: str) -> Response:
         receipt = receipt_of(conn, session.pmc_id, transfer_id)
     except HTTPException:
         raise HTTPException(404, "no such payment of yours") from None
+    # A tenant who left the lease keeps the receipts of what was paid by their day, and reads
+    # nothing paid after it (U-100).
     if (
         conn.execute(
-            "SELECT 1 FROM trust_lease_tenants WHERE pmc_id = %s AND lease_id = %s"
-            " AND tenant_id IN (SELECT trust_tenant_records(%s, %s))",
-            (session.pmc_id, receipt.lease_id, session.pmc_id, session.person_id),
+            "SELECT 1 FROM trust_lease_tenants AS lt"
+            " LEFT JOIN trust_lease_departures AS d"
+            "   ON d.lease_id = lt.lease_id AND d.tenant_id = lt.tenant_id"
+            " WHERE lt.pmc_id = %s AND lt.lease_id = %s"
+            " AND lt.tenant_id IN (SELECT trust_tenant_records(%s, %s))"
+            " AND (d.left_on IS NULL OR d.left_on >= %s)",
+            (
+                session.pmc_id,
+                receipt.lease_id,
+                session.pmc_id,
+                session.person_id,
+                receipt.received_on,
+            ),
         ).fetchone()
         is None
     ):

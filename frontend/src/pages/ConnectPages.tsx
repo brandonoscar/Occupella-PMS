@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ApiError, api } from "../api";
 import { Badge } from "../components/Badge";
+import { Field } from "../components/Field";
 import { Button, LinkButton } from "../components/Button";
 import { Notice } from "../components/Notice";
 import { Card, PageHeader } from "../components/Shell";
@@ -14,7 +15,13 @@ import { STATUS } from "../payments";
 // a payment by bank or card with what the bank, the card network or a dispute did, and saving a
 // bank account or card for autopay. Each says what Stripe's would, and moves no money.
 
-type FakeAccount = { company: string; charges_enabled: boolean };
+type FakeAccount = {
+  company: string;
+  charges_enabled: boolean;
+  bank_account_id: string;
+  bank_account: string;
+  bank_last4: string | null;
+};
 type FakePayment = {
   method: Method;
   amount: string;
@@ -57,27 +64,38 @@ function useFake<T>(path: string) {
   return { page, error, send };
 }
 
-// Stripe's onboarding, as the fake platform plays it: finished, or left wanting something.
+// Stripe's onboarding, as the fake platform plays it: finished, or left wanting something, and
+// the bank account it pays out to (shown to the platform, or not: docs/edge-cases.md P-169).
 export function ConnectOnboardingPage() {
   const account = window.location.hash.slice(1);
   const { page, error, send } = useFake<FakeAccount>(
     `${CONNECT}/fake/accounts/${encodeURIComponent(account)}`,
   );
+  const [payout, setPayout] = useState("");
+  const shown = /^[0-9]{4}$/.test(payout) ? { payout_last4: payout } : {};
   return (
     <main className="mx-auto flex max-w-xl flex-col gap-4 p-6">
       <PageHeader title={TITLE} description={DESCRIPTION} />
       <Notice tone="error">{error}</Notice>
       {page !== null && (
         <Card title={`Onboarding for ${page.company}`}>
+          <div className="mb-3">
+            <Field label="Pays out to the bank account ending in (empty: Stripe shows the platform nothing)"
+              id="fake-payout-last4" inputMode="numeric" maxLength={4} value={payout}
+              onChange={(e) => setPayout(e.target.value.trim())} />
+            {page.bank_last4 && (
+              <p className="mt-1 text-sm text-ink-muted">The trust account {page.bank_account} ends in {page.bank_last4}.</p>
+            )}
+          </div>
           <p className="mb-4 text-base" data-testid="fake-onboarding">
             {page.charges_enabled
               ? "Finished: the account takes payments and pays out."
               : "Stripe asks for the business's details and the bank account it pays out to."}
           </p>
           <div className="flex flex-wrap gap-2">
-            <Button onClick={() => send({ outcome: "finished" })}>Finish onboarding</Button>
-            <Button variant="secondary" onClick={() => send({ outcome: "wanting" })}>Leave the bank account for later</Button>
-            <LinkButton href="/settings/setup?connect=back">Back to Company setup</LinkButton>
+            <Button onClick={() => send({ outcome: "finished", ...shown })}>Finish onboarding</Button>
+            <Button variant="secondary" onClick={() => send({ outcome: "wanting", ...shown })}>Leave the bank account for later</Button>
+            <LinkButton href={`/bank-accounts/${page.bank_account_id}?connect=back`}>Back to {page.bank_account}</LinkButton>
           </div>
         </Card>
       )}

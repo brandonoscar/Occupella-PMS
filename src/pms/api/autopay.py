@@ -189,7 +189,7 @@ def set_up(session: Tenant, conn: Conn, request: Request, lease_id: UUID, body: 
     payer = tenant.still_on(conn, session, lease_id)
     chosen, _ = op.settings_of(conn, session.pmc_id)
     reason = op.why_not(conn, request, session.pmc_id, lease_id, chosen)
-    partner = op.partner_of(request, conn, session.pmc_id)
+    partner = op.partner_for_lease(request, conn, session.pmc_id, lease_id)
     if reason is not None or partner is None:
         raise HTTPException(409, op.SAID[reason] if reason else op.OFF)
     for before in autopays(conn, session.pmc_id, lease_id, payer):

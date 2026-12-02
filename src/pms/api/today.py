@@ -5,7 +5,9 @@ trust bank accounts with no broker on file or a signer's bond running out, secur
 signed lease asked that are not all held yet, the owner draws prepared on the draw day, and the
 fixed-term leases gone month to month with no renewal signed, the drafts software proposed
 with an API key waiting for a decision (ADR 0011), and rent that stopped posting: no rent run in
-two days (docs/edge-cases.md H-021).
+two days (docs/edge-cases.md H-021). For admins alone, what the server itself needs: no good
+backup in over a day (H-031), a proxy PMS_TRUSTED_PROXIES doesn't name (H-067), and staff members
+to invite again waiting for a second admin (U-015).
 
 Read only. Each part comes from the route of the page that does that work (rent, bills,
 month-end, leasing, the journal, vendors), so the two never disagree; this only picks out what needs
@@ -20,10 +22,12 @@ from typing import Annotated, Any
 from uuid import UUID
 
 import psycopg
-from fastapi import APIRouter, Query
+from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel
 
+from pms import backups, connect, payments
 from pms.api import (
+    disputes,
     drafts,
     journal,
     leasing,
@@ -35,9 +39,13 @@ from pms.api import (
     reconcile,
     rent,
     signers,
+    staff,
+    staff_invites,
+    throttle,
     vendors,
 )
 from pms.api.deps import Conn, Staff
+from pms.api.payment_keys import is_admin
 
 router = APIRouter(prefix="/api/today")
 
@@ -223,6 +231,42 @@ def autopays_moved(conn: psycopg.Connection[Any], pmc_id: UUID, day: date) -> li
     ]
 
 
+class PayoutBank(BaseModel):
+    bank_account_id: UUID
+    bank_account: str
+    # "doesn't match": Stripe pays out to another bank account than this trust account;
+    # "unknown": Stripe didn't show where it pays out, or the trust account's own last four
+    # isn't on file.
+    standing: str
+    payout_last4: str | None
+    bank_last4: str | None
+
+
+def payout_banks(conn: psycopg.Connection[Any], pmc_id: UUID) -> list[PayoutBank]:
+    """Each operating trust bank account whose connected Stripe account doesn't pay out to it,
+    or isn't known to: it takes no payment online until it does (docs/edge-cases.md P-169)."""
+    found = []
+    for bank in payments.operating_banks(conn, pmc_id):
+        connection = connect.connection_of(conn, pmc_id, bank)
+        if connection is None or connection.payout_ok:
+            continue
+        name = conn.execute(
+            "SELECT display_name FROM trust_bank_accounts WHERE id = %s", (bank,)
+        ).fetchone()
+        assert name is not None
+        known = connection.payout_last4 is not None and connection.bank_last4 is not None
+        found.append(
+            PayoutBank(
+                bank_account_id=bank,
+                bank_account=name[0],
+                standing="doesn't match" if known else "unknown",
+                payout_last4=connection.payout_last4,
+                bank_last4=connection.bank_last4,
+            )
+        )
+    return found
+
+
 class RentNotPosted(BaseModel):
     # The last day a rent run ran for (the nightly run's or an admin's Run rent now), or None.
     last_posted_on: date | None
@@ -249,6 +293,12 @@ def rent_not_posted(conn: psycopg.Connection[Any], pmc_id: UUID, day: date) -> R
     if since is None or day - since < RENT_RUN_LATE:
         return None
     return RentNotPosted(last_posted_on=last, waiting_since=since)
+
+
+class BackupStale(BaseModel):
+    # When the last good backup finished, if one ever did, and what the latest failure said.
+    last_good_at: datetime | None
+    failed: str | None
 
 
 class Today(BaseModel):
@@ -288,6 +338,19 @@ class Today(BaseModel):
     rent_not_posted: RentNotPosted | None = None
     # Autopays stopped because the company's payments account changed (P-065).
     autopays_moved: list[AutopayMoved] = []
+    # Card disputes open for part of a payment: only that part came off the books (P-167).
+    part_disputes: list[disputes.PartDispute] = []
+    # Admins only. No good backup of the books in over a day, on a server whose backup service
+    # records them (H-031); none on a server that records none.
+    backup_stale: BackupStale | None = None
+    # Admins only. Proxies whose requests carry X-Forwarded-For that PMS_TRUSTED_PROXIES doesn't
+    # name, heard from in the last hour by this server process (H-067).
+    untrusted_proxies: list[str] = []
+    # Admins only. Staff members to invite again, waiting for a second admin (U-015).
+    staff_invites_waiting: list[staff_invites.Waiting] = []
+    # To an admin: trust bank accounts whose Stripe account pays out elsewhere, or isn't known
+    # to pay out to them, so they take no payment online (P-169).
+    payout_banks: list[PayoutBank] = []
 
 
 # The leases named as the rent page names them: property, unit and every tenant on it.
@@ -368,10 +431,37 @@ def rent_past_due(
     return [(lease, due_on, Decimal(left)) for lease, due_on, left in conn.execute(query, params)]
 
 
+def for_admins(
+    conn: psycopg.Connection[Any], session: Staff, seen: throttle.ProxiesSeen | None
+) -> tuple[BackupStale | None, list[str], list[staff_invites.Waiting]]:
+    """What the server needs of an admin: the backups, a proxy to name, invites to approve."""
+    if "admin" not in staff.roles_of(conn, session):
+        return None, [], []
+    stale = backups.stale(conn, session.pmc_id)
+    backup = (
+        None if stale is None else BackupStale(last_good_at=stale.last_good_at, failed=stale.failed)
+    )
+    return backup, [] if seen is None else seen.recent(), staff_invites.waiting(conn, session)
+
+
 @router.get("")
-def today(session: Staff, conn: Conn, on: Annotated[date | None, Query()] = None) -> Today:
+def today_page(
+    session: Staff, conn: Conn, request: Request, on: Annotated[date | None, Query()] = None
+) -> Today:
     """What needs someone on the day (the company's today by default)."""
+    return today(session, conn, on, getattr(request.app.state, "proxies_seen", None))
+
+
+def today(
+    session: Staff,
+    conn: Conn,
+    on: date | None = None,
+    seen: throttle.ProxiesSeen | None = None,
+) -> Today:
+    """What needs someone on the day (the company's today by default); `seen`, the proxies this
+    server process heard from that PMS_TRUSTED_PROXIES doesn't name."""
     day = on or rent.today(conn, session.pmc_id)
+    stale, proxies, invites = for_admins(conn, session, seen)
     # Rent due before the day and still open, by the rent page's own open charges: only these
     # leases are read further, not every lease's whole rent page.
     due: dict[UUID, list[tuple[date, Decimal]]] = {}
@@ -462,11 +552,16 @@ def today(session: Staff, conn: Conn, on: Annotated[date | None, Query()] = None
         month_to_month=holdovers(conn, session.pmc_id, day),
         move_out_notices=notices_given(conn, session.pmc_id, day),
         autopays_moved=autopays_moved(conn, session.pmc_id, day),
+        part_disputes=disputes.part_disputes(conn, session.pmc_id),
+        payout_banks=payout_banks(conn, session.pmc_id) if is_admin(conn, session) else [],
         messages_waiting=[t for t in messages.threads(conn, session.pmc_id) if t.waiting],
         drafts_waiting=[
             drafts.row_of(d) for d in drafts.drafts_of(conn, session.pmc_id, show="waiting")[0]
         ],
         rent_not_posted=rent_not_posted(conn, session.pmc_id, day),
+        backup_stale=stale,
+        untrusted_proxies=proxies,
+        staff_invites_waiting=invites,
         renters_insurance=[
             Uninsured(
                 lease_id=lease,

@@ -1128,6 +1128,7 @@ test("staff pay part of a bill by check with its number, the statement matches t
     .getByLabel("Statement file (CSV or OFX)")
     .setInputFiles({ name: "statement.csv", mimeType: "text/csv", buffer: Buffer.from(csv) });
   await page.getByRole("button", { name: "Import statement" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Import" }).click();
   await expect(page.getByText("1 check matched to bill payments by number and amount.")).toBeVisible();
 
   // The other line looks like RF-4002, not paid yet: staff confirm, and it is recorded paid.
@@ -3454,9 +3455,17 @@ test("the company covers an owner's shortfall when a payment bounces, and the ow
   // The owner's page says what they owe the company; staff take it back once the owner sends money.
   const account = await ownerProperty(page, "Demo Owner A", "Cedar House");
   await expect(account.getByRole("cell").nth(2)).toHaveText("$0.00");
-  const owes = "Cedar House owes the company $110.00: it covered the account when a payment bounced and the account was short.";
+  const owes = "Cedar House owes the company $110.00: it covered the account when a payment bounced and the account was short. Draws keep it back until it is repaid.";
   await expect(page.getByRole("main")).toContainText(owes);
   await recordContribution(page, "Demo Owner A", "Cedar House", "200.00");
+  // Draws hold back what the owner owes the company: Available is the cash
+  // less the reserve, the unpaid bills and the $110.00.
+  const cells = (await ownerProperty(page, "Demo Owner A", "Cedar House")).getByRole("cell");
+  await expect(cells.nth(2)).toHaveText("$200.00");
+  const kept = async (n: number) => Number((await cells.nth(n).textContent())!.replace(/[$,()]/g, ""));
+  const left = Math.max(200 - (await kept(3)) - (await kept(4)) - 110, 0);
+  await expect(cells.nth(5)).toHaveText(DOLLARS.format(left));
+  await page.getByRole("tab", { name: "Financials", exact: true }).click();
   await page.getByRole("button", { name: "Take repayment" }).click();
   const repaying = page.getByRole("dialog", { name: "Take repayment" });
   await expect(repaying).toContainText("Owed to the company: $110.00");
@@ -3465,6 +3474,59 @@ test("the company covers an owner's shortfall when a payment bounces, and the ow
   await expect(page.getByRole("main")).toContainText("$110.00 repaid to the company from Cedar House.");
   await expect(page.getByRole("main")).not.toContainText(owes);
   await expect((await ownerProperty(page, "Demo Owner A", "Cedar House")).getByRole("cell").nth(2)).toHaveText("$90.00");
+});
+
+// docs/edge-cases.md M-153 (the founder, 2026-11-15): Drew Sample paid this
+// month's $30.00 resident benefit package, which the company keeps, and the company took its fees
+// out of trust since. The lease ends on the month's first day: the package's days after it go
+// back to Drew as prepaid rent, not off the owner's rent. The company's fee account holds none of
+// it now, so it waits on the lease's page until staff give it back, the company's own deposit
+// first.
+test("the company gives back what it kept of a fee past a lease's early end, its own money first once its fees left trust", async ({
+  page,
+}) => {
+  const people = seed.features["company-fees-back"]!;
+  await joinAsStaff(page, people.manager);
+  const first = firstOfThisMonth();
+  const now = new Date();
+  const days = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0)).getUTCDate();
+  // What the package comes to for its one day, to the cent, and the rest of it, given back.
+  const back = DOLLARS.format(30 - Math.round((30 * 100) / days) / 100);
+
+  // The lease's page, kept to come back to: once ended, the rent roll lists it no longer.
+  await openLease(page, "Aspen Row, Unit 1");
+  const leasePage = page.url();
+  await section(page, "Move-outs");
+  const moving = page.getByRole("region", { name: "Aspen Row / Unit 1: Drew Sample" });
+  await moving.getByText("Move-out for Unit 1").click();
+  await moving.getByLabel("Last day").fill(first);
+  await moving.getByRole("button", { name: "End the lease" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "End the lease" }).click();
+  await expect(moving).toContainText(`The lease ends on ${us(first)}.`);
+
+  await page.goto(leasePage);
+  const lease = page.getByRole("main");
+  await expect(page.getByRole("heading", { level: 1, name: /^Aspen Row · Unit 1 · / })).toBeVisible();
+  const prepaidBefore = (await page.getByTestId("prepaid").textContent()) ?? "";
+  await expect(page.getByTestId("fees-back")).toHaveText(
+    `The company owes back ${back} of the fees it keeps, for the days after the lease ended.`,
+  );
+  await expect(lease).toContainText(
+    `Its fee account holds $0.00 of it: the company deposits ${back} of its own money first.`,
+  );
+  await page.getByRole("button", { name: new RegExp(`^Give back \\${back.replace(".", "\\.")}`) }).click();
+  await expect(page.getByRole("alertdialog")).toContainText(
+    `Give back ${back} as the tenant's prepaid rent? ${back} of the company's own money goes into trust first.`,
+  );
+  await page.getByRole("alertdialog").getByRole("button", { name: "Give it back", exact: true }).click();
+  await expect(page.getByText(`Gave back ${back} as prepaid rent.`)).toBeVisible();
+  await expect(page.getByTestId("fees-back")).toHaveCount(0);
+  const before = Number(prepaidBefore.replace(/[$,]/g, ""));
+  const given = Number(back.replace(/[$,]/g, ""));
+  await expect(page.getByTestId("prepaid")).toHaveText(DOLLARS.format(before + given));
+  await leaseTab(page, "Ledger");
+  await expect(lease.getByText("Fee given back as prepaid rent").first()).toBeVisible();
+  await expectAccessible(page);
 });
 
 test("a company has tenants' prepaid rent pay their new rent by itself, and Run rent now uses it", async ({ page }) => {
@@ -4992,7 +5054,7 @@ test("staff record a deposit the owner holds outside trust on the lease page, se
   await expectAccessible(page);
 });
 
-test("staff record money they can't match yet as unapplied cash, month-end waits for it, and they apply part to a lease and refund the rest", async ({
+test("staff record money they can't match yet as unapplied cash, month-end waits for it, and they apply part to a lease, record part as an owner's money and refund the rest", async ({
   page,
 }) => {
   const people = seed.features["unapplied-cash"]!;
@@ -5037,15 +5099,30 @@ test("staff record money they can't match yet as unapplied cash, month-end waits
   await expect(page.getByText("Applied $300.00 of unapplied cash to Aspen Row · Unit 1.")).toBeVisible();
   await expect(card.getByRole("row", { name: "J. Sample $200.00", exact: true })).toBeVisible();
 
-  // The rest goes back to who sent it, once staff confirm the amount.
+  // $120.00 of it was Demo Owner B's money all along: it becomes their
+  // contribution to Aspen Row, once staff confirm the amount.
   await page.getByRole("button", { name: "Actions for J. Sample $200.00", exact: true }).click();
+  await page.getByRole("menuitem", { name: "It's an owner's money", exact: true }).click();
+  panel = page.getByRole("dialog", { name: "An owner's money" });
+  await panel.getByLabel("Owner's property account").selectOption({ label: "Demo Owner B, Aspen Row" });
+  await panel.getByLabel("Amount (leave empty for all $200.00)").fill("120.00");
+  await panel.getByRole("button", { name: /^Record \$120\.00 as the owner's/ }).click();
+  await expect(page.getByRole("alertdialog")).toContainText(
+    "Record $120.00 of unapplied cash from J. Sample as Demo Owner B, Aspen Row's contribution?",
+  );
+  await page.getByRole("alertdialog").getByRole("button", { name: "Record contribution", exact: true }).click();
+  await expect(page.getByText("Recorded $120.00 as Demo Owner B, Aspen Row's contribution.")).toBeVisible();
+  await expect(card.getByRole("row", { name: "J. Sample $80.00", exact: true })).toBeVisible();
+
+  // The rest goes back to who sent it, once staff confirm the amount.
+  await page.getByRole("button", { name: "Actions for J. Sample $80.00", exact: true }).click();
   await page.getByRole("menuitem", { name: "Refund", exact: true }).click();
   panel = page.getByRole("dialog", { name: "Refund unapplied cash" });
   await expect(panel.getByLabel("Paid to")).toHaveValue("J. Sample");
-  await panel.getByRole("button", { name: /^Refund \$200\.00/ }).click();
-  await expect(page.getByRole("alertdialog")).toContainText("Refund $200.00 of unapplied cash to J. Sample by check");
+  await panel.getByRole("button", { name: /^Refund \$80\.00/ }).click();
+  await expect(page.getByRole("alertdialog")).toContainText("Refund $80.00 of unapplied cash to J. Sample by check");
   await page.getByRole("alertdialog").getByRole("button", { name: "Refund", exact: true }).click();
-  await expect(page.getByText("Refunded $200.00 to J. Sample.")).toBeVisible();
+  await expect(page.getByText("Refunded $80.00 to J. Sample.")).toBeVisible();
   await expect(card.getByText("None held.")).toBeVisible();
   await expectAccessible(page);
 
@@ -5637,6 +5714,77 @@ test("an owner adds money to a property's account online once the company takes 
 });
 
 
+test("staff refund a tenant's payment online in part from the lease's ledger and an owner's from their Financials, and the books move once the partner says it went through", async ({
+  browser,
+  page,
+}) => {
+  const people = seed.features["refunds"]!;
+  await joinAsStaff(page, people.manager);
+  await page.goto("/settings/setup");
+  const card = part(page, "Online payments");
+  await card.getByRole("button", { name: "Edit online payments" }).click();
+  const settings = page.getByRole("dialog", { name: "Online payments" });
+  await settings.getByLabel("Tenants and owners may pay online").check();
+  await settings.getByRole("button", { name: "Save" }).click();
+  await expect(card.getByTestId("online-payments")).toHaveText(
+    "On: tenants and owners pay by bank for free, and the company pays the processing fee.",
+  );
+
+  // The tenant pays $100.00 online; nothing is owed, so it is held as prepaid rent.
+  const tenant = await (await browser.newContext()).newPage();
+  await joinPortal(tenant, people.taylor);
+  await portalSection(tenant, "Payments");
+  const pay = part(tenant, "Pay online");
+  await pay.getByLabel("Amount").fill("100.00");
+  await pay.getByRole("button", { name: "Pay online" }).click();
+  await expect(tenant.getByTestId("fake-total")).toHaveText("$100.00");
+  await tenant.getByRole("button", { name: "The bank paid it" }).click();
+  await expect(tenant.getByText("Paid", { exact: true })).toBeVisible();
+  await tenant.close();
+
+  // Staff refund $40.00 of it from the lease's ledger, once they confirm the amount: the test
+  // partner refunds it at once, and the books move.
+  await openLease(page, "Cedar House, House");
+  await leaseTab(page, "Ledger");
+  const received = part(page, "Payments received");
+  const online = received.getByRole("row", { name: /Paid online/ }).first();
+  await online.getByRole("button", { name: /^Actions for / }).click();
+  await page.getByRole("menuitem", { name: "Refund" }).click();
+  await expect(online).toContainText("Left to refund: $100.00 of $100.00");
+  await online.getByLabel("Amount to refund").fill("40.00");
+  await online.getByRole("button", { name: /^Refund \$40\.00/ }).click();
+  const asked = page.getByRole("alertdialog");
+  await expect(asked).toContainText("Refund $40.00 of the $100.00 payment?");
+  await asked.getByRole("button", { name: "Refund $40.00" }).click();
+  await expect(page.getByRole("main")).toContainText("Refunded $40.00: it is in the books.");
+  await expect(received.getByRole("row", { name: /Paid online/ }).first()).toContainText(/Refund of \$40\.00 asked .*: refunded/);
+
+  // The owner pays $125.00 into Birch Flats online, and staff refund it all from their Financials.
+  const owner = await (await browser.newContext()).newPage();
+  await joinPortal(owner, people.owner_a);
+  const add = part(owner, "Add money");
+  await add.getByLabel("Property").selectOption({ label: "Birch Flats" });
+  await add.getByLabel("Amount").fill("125.00");
+  await add.getByRole("button", { name: "Pay by bank" }).click();
+  await expect(owner.getByTestId("fake-total")).toHaveText("$125.00");
+  await owner.getByRole("button", { name: "The bank paid it" }).click();
+  await expect(owner.getByText("Paid", { exact: true })).toBeVisible();
+  await owner.close();
+  await openOwner(page, "Demo Owner A");
+  await page.getByRole("tab", { name: "Financials", exact: true }).click();
+  const paidIn = part(page, "Paid in online");
+  await expect(paidIn).toContainText("Birch Flats · $125.00");
+  await paidIn.getByRole("button", { name: "Refund", exact: true }).click();
+  const panel = page.getByRole("dialog", { name: "Refund" });
+  await panel.getByRole("button", { name: /^Refund \$125\.00/ }).click();
+  await expect(page.getByRole("alertdialog")).toContainText("It comes back out of the owner's account.");
+  await page.getByRole("alertdialog").getByRole("button", { name: "Refund $125.00" }).click();
+  await expect(page.getByRole("main")).toContainText("Refunded $125.00: it is in the books.");
+  await expect(paidIn).toContainText(/Refund of \$125\.00 asked .*: refunded/);
+  await expect(paidIn.getByRole("button", { name: "Refund", exact: true })).toHaveCount(0);
+});
+
+
 test("a tenant sets up autopay, saves a bank account and turns it off, Run rent now starts a payment, the bank pays it, and staff turn it off", async ({
   browser,
   page,
@@ -5827,6 +5975,149 @@ test("staff set the draw day and how owners and vendors are paid, keep the bank'
   const billRecords = (await billFile.text()).split(/\r?\n/).filter(Boolean);
   expect(billRecords.find((record) => record.startsWith("5"))).toContain("CCD");
   expect(billRecords.find((record) => record.startsWith("6"))?.slice(1, 3)).toBe("32");
+});
+
+test("staff record an owner's ACH draw the bank returned, void and reissue a check and print it, void it alone, and a vendor's ACH payment comes back owed again", async ({
+  page,
+}) => {
+  const people = seed.features["payout-returns"]!;
+  await joinAsStaff(page, people.manager);
+
+  // Demo Owner A's draw by ACH came back: the account was closed.
+  await openOwner(page, "Demo Owner A");
+  await page.getByRole("tab", { name: "Financials" }).click();
+  const draws = page.getByRole("table", { name: "Draws" });
+  const achDraw = draws.getByRole("row", { name: `Demo Owner A, Owner draw, Birch Flats, ${us(today())}` });
+  await expect(achDraw).toContainText("ACH");
+  await achDraw.getByRole("button", { name: "Actions for Demo Owner A, Owner draw, Birch Flats" }).click();
+  await page.getByRole("menuitem", { name: "Returned by the bank" }).click();
+  const returned = page.getByRole("dialog", { name: "Returned by the bank" });
+  await returned.getByLabel("Why the bank returned it").selectOption({ label: "Account closed" });
+  await returned.getByRole("button", { name: "Record the $400.00 return" }).click();
+  await expect(page.getByRole("alertdialog")).toContainText(
+    `Put $400.00 back into Demo Owner A's balance? The bank returned it on ${us(today())}.`,
+  );
+  await page.getByRole("alertdialog").getByRole("button", { name: "Put it back" }).click();
+  await expect(page.getByRole("main")).toContainText("$400.00 came back into trust: Account closed.");
+  await expect(achDraw).toContainText("Returned");
+  await expect(achDraw).toContainText(`Returned by the bank ${us(today())}: Account closed`);
+  // How they are paid says so until staff check their bank account.
+  await page.getByRole("tab", { name: "Summary" }).click();
+  await expect(part(page, "Payouts")).toContainText(
+    `The bank returned Demo Owner A's last ACH draw on ${us(today())} (Account closed): check their bank account before paying them by ACH again.`,
+  );
+  await section(page, "Pay owners");
+  await expect(page.getByRole("row", { name: "Demo Owner A, Birch Flats" }).getByTestId("ach-returned"))
+    .toHaveText(`Last ACH returned ${us(today())}: Account closed`);
+
+  // Demo Owner B's check 6001 was lost: voided and reissued as the next check, which prints again.
+  const paid = page.getByRole("table", { name: "Owner draws paid" });
+  const checkDraw = paid.getByRole("row", { name: `Demo Owner B, Owner draw, Aspen Row, ${us(today())}` });
+  await checkDraw.getByRole("button", { name: "Actions for Demo Owner B, Owner draw, Aspen Row" }).click();
+  await page.getByRole("menuitem", { name: "Void check 6001" }).click();
+  let voiding = page.getByRole("dialog", { name: "Void check" });
+  await voiding.getByLabel("Why").fill("Lost in the mail");
+  await voiding.getByRole("button", { name: "Void and reissue" }).click();
+  await expect(page.getByRole("alertdialog")).toContainText(
+    "Void check 6001 and reissue it as the account's next check? The payout of $200.00 stands; no money moves.",
+  );
+  await page.getByRole("alertdialog").getByRole("button", { name: "Void and reissue" }).click();
+  await expect(page.getByRole("main")).toContainText("Voided check 6001: reissued as check 6002.");
+  await expect(checkDraw).toContainText(`Check 6001 voided ${us(today())} (Lost in the mail), reissued as 6002`);
+  const reprint = await page.request.get(
+    (await checkDraw.getByRole("link", { name: "Print" }).getAttribute("href")) ?? "",
+  );
+  expect([reprint.status(), reprint.headers()["content-type"]]).toEqual([200, "application/pdf"]);
+  expect(pdfText(await reprint.body())).toContain("6002");
+
+  // The reissued check was never cashed either: voided alone, its money comes back.
+  await checkDraw.getByRole("button", { name: "Actions for Demo Owner B, Owner draw, Aspen Row" }).click();
+  await page.getByRole("menuitem", { name: "Void check 6002" }).click();
+  voiding = page.getByRole("dialog", { name: "Void check" });
+  await voiding.getByLabel("Why").fill("Owner asked to be paid by ACH");
+  await voiding.getByLabel("Void only: the money comes back into trust").check();
+  await voiding.getByRole("button", { name: "Void the check" }).click();
+  await expect(page.getByRole("alertdialog")).toContainText("Void check 6002 and put $200.00 back into trust?");
+  await page.getByRole("alertdialog").getByRole("button", { name: "Void it" }).click();
+  await expect(page.getByRole("main")).toContainText("Voided check 6002: $200.00 came back into trust.");
+  await expect(checkDraw).toContainText("Check void");
+
+  // Demo Plumbing Co's ACH payment of PLB-R1 came back: the bill is owed again.
+  await section(page, "Bills");
+  await page.getByRole("link", { name: "Pay bills" }).click();
+  const billPaid = page.getByRole("table", { name: "Bill payments" })
+    .getByRole("row", { name: `Demo Plumbing Co, Bill PLB-R1, ${us(today())}` });
+  await billPaid.getByRole("button", { name: "Actions for Demo Plumbing Co, Bill PLB-R1" }).click();
+  await page.getByRole("menuitem", { name: "Returned by the bank" }).click();
+  const vendorBack = page.getByRole("dialog", { name: "Returned by the bank" });
+  await vendorBack.getByLabel("Why the bank returned it").selectOption({ label: "Invalid account number" });
+  await vendorBack.getByRole("button", { name: "Record the $120.00 return" }).click();
+  await expect(page.getByRole("alertdialog")).toContainText(
+    "Put $120.00 back for Demo Plumbing Co, and Bill PLB-R1 is owed again by that much?",
+  );
+  await page.getByRole("alertdialog").getByRole("button", { name: "Put it back" }).click();
+  await expect(page.getByRole("main")).toContainText("$120.00 came back into trust: Invalid account number.");
+  await expect(billPaid).toContainText("Returned");
+
+  // PLB-R2's check 5900 was torn: voided and reissued under the account's next number.
+  const billCheck = page.getByRole("table", { name: "Bill payments" })
+    .getByRole("row", { name: `Demo Plumbing Co, Bill PLB-R2, ${us(today())}` });
+  await billCheck.getByRole("button", { name: "Actions for Demo Plumbing Co, Bill PLB-R2" }).click();
+  await page.getByRole("menuitem", { name: "Void check 5900" }).click();
+  voiding = page.getByRole("dialog", { name: "Void check" });
+  await voiding.getByLabel("Why").fill("Torn");
+  await voiding.getByRole("button", { name: "Void and reissue" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Void and reissue" }).click();
+  await expect(page.getByRole("main")).toContainText("Voided check 5900: reissued as check 6003.");
+  await expect(billCheck).toContainText("Check 6003");
+  await page.reload();
+  await expect(page.getByLabel("Pay Demo Plumbing Co PLB-R1")).toBeVisible();
+});
+
+test("staff see a statement's days, lines and balances before it comes in, remove one imported by mistake, and bring the file in again", async ({
+  page,
+}) => {
+  const people = seed.features["statement-removals"]!;
+  await joinAsStaff(page, people.manager);
+  await page.getByRole("navigation", { name: "Sections" }).getByRole("link", { name: "Banking", exact: true }).click();
+  await page.getByRole("row", { name: /Demo operating trust/ }).getByRole("link").first().click();
+  await page.getByRole("tab", { name: "Statements" }).click();
+  const statements = page.getByRole("table", { name: "Statements" });
+  const before = await statements.getByRole("row").count();
+
+  // Another account's file: the import asks first, saying what it would bring in.
+  const csv = ["Date,Description,Amount,Reference", `${today()},DEPOSIT,75.00,X-1`].join("\n");
+  const choose = () => page.getByLabel("Statement file (CSV or OFX)")
+    .setInputFiles({ name: "other-account.csv", mimeType: "text/csv", buffer: Buffer.from(csv) });
+  await choose();
+  await expect(page.getByText("Ready: other-account.csv.")).toBeVisible();
+  await page.getByRole("button", { name: "Import statement" }).click();
+  await expect(page.getByRole("alertdialog")).toContainText(
+    `Import 1 line, ${us(firstOfThisMonth())} to ${us(today())}:`,
+  );
+  await expect(page.getByRole("alertdialog")).toContainText("$75.00 in, $0.00 out");
+  await page.getByRole("alertdialog").getByRole("button", { name: "Import" }).click();
+  await expect(page.getByText(`Imported 1 line, ${us(firstOfThisMonth())} to ${us(today())}.`)).toBeVisible();
+  await expect(statements.getByRole("row")).toHaveCount(before + 1);
+
+  // It was the wrong account's: removed, naming why.
+  const period = `${us(firstOfThisMonth())} to ${us(today())}`;
+  await page.getByRole("button", { name: `Actions for statement ${period}` }).click();
+  await page.getByRole("menuitem", { name: "Remove" }).click();
+  const removing = page.getByRole("dialog", { name: "Remove statement" });
+  await removing.getByLabel("Why").fill("Another account's file");
+  await removing.getByRole("button", { name: "Remove statement" }).click();
+  await expect(page.getByRole("alertdialog")).toContainText(`Remove the statement of ${period}, 1 line closing at`);
+  await page.getByRole("alertdialog").getByRole("button", { name: "Remove" }).click();
+  await expect(page.getByText(`Removed the statement of ${period}. Import the right file next.`)).toBeVisible();
+  await expect(statements.getByRole("row")).toHaveCount(before);
+
+  // The same file comes in again, as a statement no longer there.
+  await choose();
+  await page.getByRole("button", { name: "Import statement" }).click();
+  await expect(page.getByRole("alertdialog")).not.toContainText("imported already");
+  await page.getByRole("alertdialog").getByRole("button", { name: "Import" }).click();
+  await expect(page.getByText(`Imported 1 line, ${us(firstOfThisMonth())} to ${us(today())}.`)).toBeVisible();
 });
 
 test("staff receive a payment with a note and the check's photo, choose the charges it pays first, and save and add another", async ({
@@ -6481,6 +6772,26 @@ test("an admin enters the company's own Stripe keys in Company setup: only the l
   await expect(card.getByText("Test", { exact: true })).toBeVisible();
   await expect(page.locator("body")).not.toContainText(secretKey);
 
+  // A second property LLC's operating trust account: one Stripe account pays out to one, so the
+  // admin says which the keys pay out to, and only its payments go through them (P-034).
+  await section(page, "Banking");
+  await page.getByRole("button", { name: "Add bank account" }).click();
+  const adding = page.getByRole("dialog", { name: "Add bank account" });
+  await adding.getByLabel("Holds").selectOption({ label: "Operating: rent and owners' money" });
+  await adding.getByLabel("Bank account name").fill("LLC two trust account");
+  await adding.getByRole("button", { name: "Add bank account" }).click();
+  await expect(page.getByRole("heading", { level: 1, name: "LLC two trust account" })).toBeVisible();
+  await settings(page, "Company setup");
+  const keys = part(page, "Stripe keys");
+  await expect(keys.getByTestId("keys-pay-out-to")).toHaveText(
+    "Your Stripe keys take no payments until you say which trust account Stripe pays out to.",
+  );
+  await keys.getByLabel("Stripe pays out to").selectOption({ label: "Demo operating trust account" });
+  await keys.getByRole("button", { name: "Save payout account" }).click();
+  await expect(keys.getByTestId("keys-pay-out-to")).toHaveText(
+    "Your Stripe keys take the payments of Demo operating trust account only.",
+  );
+
   await card.getByRole("button", { name: "Actions for Stripe keys" }).click();
   await page.getByRole("menuitem", { name: "Remove keys" }).click();
   await page.getByRole("alertdialog").getByRole("button", { name: "Remove keys" }).click();
@@ -6488,7 +6799,7 @@ test("an admin enters the company's own Stripe keys in Company setup: only the l
 });
 
 
-test("an admin connects the company's Stripe account through Stripe Connect; a tenant pays by card, the card fee on top, and a dispute the company wins puts it back; autopay saves a card; an owner adds money by card; the admin disconnects", async ({
+test("an admin connects the trust account's own Stripe account through Stripe Connect, payments waiting while Stripe pays out elsewhere; a tenant pays by card, the card fee on top, and a dispute the company wins puts it back; autopay saves a card; an owner adds money by card; the admin disconnects", async ({
   browser,
   page,
 }) => {
@@ -6505,21 +6816,50 @@ test("an admin connects the company's Stripe account through Stripe Connect; a t
   await choices.getByRole("button", { name: "Save" }).click();
   await expect(choices).toHaveCount(0);
   const card = part(page, "Stripe Connect");
-  await expect(card.getByTestId("connect-status")).toHaveText(
-    "Not connected. Connect your Stripe account to take rent by bank and card.",
+  const accounts = card.getByRole("list", { name: "Stripe accounts" });
+  await expect(accounts.getByTestId("connect-status")).toHaveText(
+    "Not connected. Connect a Stripe account to take this account's rent by bank and card.",
   );
   await expect(card.getByTestId("connect-fees")).toContainText("bank $0.50, card $0.50 a payment");
-  await card.getByRole("button", { name: "Connect Stripe" }).click();
+  // Each operating trust account connects its own Stripe account, from its own page (P-034),
+  // once its own last four is on file: payments go online only while Stripe pays out to it.
+  await accounts.getByRole("link", { name: "Demo operating trust account" }).click();
+  await expect(page.getByRole("tab", { name: "Payments online" })).toHaveAttribute("aria-selected", "true");
+  const stripe = part(page, "Stripe account");
+  await stripe.getByLabel("This trust account's last four").fill("4321");
+  await stripe.getByRole("button", { name: "Save last four" }).click();
+  await expect(stripe.getByRole("button", { name: "Save last four" })).toBeDisabled();
+  await stripe.getByRole("button", { name: "Connect Stripe" }).click();
   await expect(page.getByRole("heading", { name: "Test Stripe Connect" })).toBeVisible();
   await page.getByRole("button", { name: "Leave the bank account for later" }).click();
-  await page.getByRole("link", { name: "Back to Company setup" }).click();
-  await expect(part(page, "Stripe Connect").getByTestId("connect-requirements")).toHaveText(
-    "Stripe still needs: external_account.",
+  await page.getByRole("link", { name: "Back to Demo operating trust account" }).click();
+  const wanting = part(page, "Stripe account");
+  await expect(wanting.getByText("Stripe still needs: external_account.")).toBeVisible();
+  // Stripe showed the platform nowhere it pays out: the admin reads it from the Stripe dashboard
+  // and confirms it, and it is another bank account: no payments online, said in plain words
+  // here, in Company setup and on an admin's Dashboard (P-169).
+  await expect(wanting.getByTestId("payout-bank")).toContainText("Stripe hasn't shown where it pays out.");
+  await wanting.getByLabel("Payout bank's last four, from your Stripe dashboard").fill("9999");
+  await wanting.getByRole("button", { name: "Confirm payout bank" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Confirm payout bank" }).click();
+  await expect(part(page, "Stripe account").getByTestId("payout-bank")).toContainText(
+    "Stripe pays out to an account ending in 9999, not this trust account (ending in 4321).",
   );
-  await part(page, "Stripe Connect").getByRole("button", { name: "Continue setup" }).click();
+  await section(page, "Dashboard");
+  await expect(attention(page, "Payout bank doesn't match")).toContainText(
+    "Demo operating trust account · Stripe pays out to ••••9999, not this trust account (••••4321)",
+  );
+  await attention(page, "Payout bank doesn't match").getByRole("link", { name: "Open bank account" }).click();
+  // Onboarding finished, Stripe says it pays out to the trust account, and Stripe's word holds:
+  // payments go through it.
+  await part(page, "Stripe account").getByRole("button", { name: "Continue setup" }).click();
+  await page.getByLabel(/Pays out to the bank account ending in/).fill("4321");
   await page.getByRole("button", { name: "Finish onboarding" }).click();
   await expect(page.getByTestId("fake-onboarding")).toContainText("Finished");
-  await page.getByRole("link", { name: "Back to Company setup" }).click();
+  await page.getByRole("link", { name: "Back to Demo operating trust account" }).click();
+  await expect(part(page, "Stripe account").getByTestId("bank-connect-status")).toContainText("Payments go through it.");
+  await expectAccessible(page);
+  await settings(page, "Company setup");
   const connected = part(page, "Stripe Connect");
   await expect(connected.getByTestId("connect-status")).toContainText("Payments go through it.");
   // Tenants pay the card fee where their state allows it.
@@ -6576,12 +6916,232 @@ test("an admin connects the company's Stripe account through Stripe Connect; a t
   await expect(owner.getByText("Paid", { exact: true })).toBeVisible();
   await owner.close();
 
-  // The admin disconnects the account: payments go back to the server's partner.
+  // The admin disconnects the trust account's Stripe account, from its page: payments go back
+  // to the server's partner.
   await page.reload();
-  const again = part(page, "Stripe Connect");
+  await part(page, "Stripe Connect").getByRole("link", { name: "Demo operating trust account" }).click();
+  const again = part(page, "Stripe account");
   await again.getByRole("button", { name: "Disconnect" }).click();
   await page.getByRole("alertdialog").getByRole("button", { name: "Disconnect" }).click();
-  await expect(part(page, "Stripe Connect").getByTestId("connect-status")).toHaveText(
-    "Not connected. Connect your Stripe account to take rent by bank and card.",
+  await expect(part(page, "Stripe account").getByTestId("bank-connect-status")).toHaveText(
+    "Not connected. Connect a Stripe account to take this account's rent by bank and card.",
   );
+});
+
+test("staff make a property commercial with a lease's own deposit return days, and a residential deposit counts from the day its tenants left", async ({
+  page,
+}) => {
+  const people = seed.features["commercial-leases"]!;
+  await joinAsStaff(page, people.manager);
+  const yearAgo = daysFromToday(-365);
+  const yesterday = daysFromToday(-1);
+
+  // Aspen Row becomes commercial from a year back.
+  await openProperty(page, "Aspen Row");
+  const use = part(page, "Use");
+  await expect(use.getByTestId("property-use")).toContainText("Residential");
+  const setting = await setupPanel(page, "Set use");
+  await setting.getByLabel("Use").selectOption("commercial");
+  await setting.getByLabel("From").fill(yearAgo);
+  await setting.getByRole("button", { name: "Save use" }).click();
+  await expect(page.getByText(`Commercial from ${us(yearAgo)}.`)).toBeVisible();
+  await expect(use.getByTestId("property-use")).toContainText("Commercial");
+  await expect(use.getByLabel("Uses from each day")).toContainText(`Commercial from ${us(yearAgo)}, set by`);
+
+  // Drew Sample's lease there takes its own 30 days.
+  await openLease(page, "Aspen Row, Unit 1");
+  const terms = part(page, "Deposit return");
+  await expect(terms.getByTestId("deposit-terms")).toContainText("no deposit return days on file");
+  const days = await setupPanel(page, "Set return days", "Set deposit return days");
+  await days.getByLabel("Return days").fill("30");
+  await days.getByRole("button", { name: "Save return days" }).click();
+  await expect(page.getByText("Due back 30 days after its last day.")).toBeVisible();
+  await expect(terms.getByTestId("deposit-terms")).toContainText("due back 30 days after its last day");
+
+  // Ended yesterday: due back 30 days after it, on Move-outs and the Dashboard. A commercial
+  // lease takes no day the tenants left.
+  await section(page, "Move-outs");
+  const commercial = page.getByRole("region", { name: "Aspen Row / Unit 1: Drew Sample" });
+  await commercial.getByText("Move-out for Unit 1").click();
+  await expect(commercial.getByLabel("Day they left (if earlier)")).toHaveCount(0);
+  await commercial.getByLabel("Last day").fill(yesterday);
+  await commercial.getByRole("button", { name: "End the lease" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "End the lease" }).click();
+  await expect(commercial).toContainText(`The lease ends on ${us(yesterday)}.`);
+  await expect(commercial.getByTestId("return-rule")).toHaveText(
+    `Commercial lease: Due back 30 days after ${us(yesterday)}, the lease's last day, as its terms set.`,
+  );
+  const due = us(daysFromToday(29));
+  await expect(commercial).toContainText(`Return by ${due}`);
+  await section(page, "Dashboard");
+  await expect(attention(page, "Deposit to return")).toContainText("Unit 1, Aspen Row (Drew Sample)");
+  await expect(attention(page, "Deposit to return")).toContainText(`due back by ${due}`);
+
+  // Elm Court stays residential: Riley Demo left five days ago, the lease's last day a week on.
+  const left = daysFromToday(-5);
+  const ends = daysFromToday(7);
+  await section(page, "Move-outs");
+  const residential = page.getByRole("region", { name: "Elm Court / Unit 1: Riley Demo" });
+  await residential.getByText("Move-out for Unit 1").click();
+  await residential.getByLabel("Last day").fill(ends);
+  await residential.getByLabel("Day they left (if earlier)").fill(left);
+  await residential.getByRole("button", { name: "End the lease" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "End the lease" }).click();
+  await expect(residential).toContainText(`The lease ends on ${us(ends)}.`);
+  await expect(residential.getByTestId("return-rule")).toHaveText(
+    new RegExp(`^Due back 1[04] days after ${us(left).replaceAll("/", "\\/")}, the day the tenants left\\.$`),
+  );
+  await openLease(page, "Elm Court, Unit 1");
+  await expect(part(page, "Deposit return").getByTestId("deposit-terms")).toContainText(
+    `The tenants left on ${us(left)}.`,
+  );
+});
+
+test("an admin brings a disabled login back, saying why; its old session stays ended and a new invite signs the tenant in again", async ({
+  browser,
+  page,
+}) => {
+  const people = seed.features["logins-back"]!;
+  await joinAsStaff(page, people.manager);
+  const tenant = await (await browser.newContext()).newPage();
+  await joinPortal(tenant, people.taylor);
+
+  await settings(page, "Logins");
+  await chooseAction(page, "Taylor Demo", "Disable");
+  await expect(page.getByText("Taylor Demo's login is disabled; they are signed out.")).toBeVisible();
+  const row = page.getByRole("row", { name: "Taylor Demo", exact: true });
+  await expect(row.getByText("Disabled", { exact: true })).toBeVisible();
+
+  // Brought back from its row's menu, in a side panel that asks why.
+  await page.getByRole("button", { name: "Actions for Taylor Demo" }).click();
+  await page.getByRole("menuitem", { name: "Enable" }).click();
+  const panel = page.getByRole("dialog", { name: "Enable Taylor Demo's login" });
+  await expect(panel).toContainText("Their old password and sessions stay ended.");
+  await panel.getByLabel("Why it comes back").fill("Disabled by mistake");
+  await panel.getByRole("button", { name: "Enable login" }).click();
+  await expect(page.getByText("Taylor Demo's login is enabled. Send them a new invite to sign in.")).toBeVisible();
+  await expect(row.getByText("Invited", { exact: true })).toBeVisible();
+  await tenant.reload();
+  await expect(tenant.getByRole("heading", { name: "Sign in" })).toBeVisible();
+
+  // A new invite from their page, shown: nobody signs in with the login until it is used.
+  await section(page, "Tenants");
+  await page.getByRole("row", { name: "Taylor Demo", exact: true }).getByRole("link", { name: "Taylor Demo" }).click();
+  const portal = part(page, "Portal");
+  await portal.getByRole("button", { name: "Edit contact details" }).click();
+  const contact = page.getByRole("group", { name: "Contact details, Taylor Demo" });
+  await contact.getByLabel("Email").fill(people.emails.taylor!);
+  await contact.getByRole("button", { name: "Save contact details" }).click();
+  await portal.getByRole("button", { name: "Send a new invite" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Send invite" }).click();
+  const link = await portal.getByLabel("Invite link, Taylor Demo").inputValue();
+  await joinPortal(tenant, link.split("#")[1]!);
+  await tenant.close();
+  await page.reload();
+  await expect(part(page, "Portal")).toContainText(`Signs in as ${people.emails.taylor}`);
+  await expect(part(page, "Portal")).toContainText("Active");
+});
+
+test("inviting again a staff member who signs in waits for a second admin, who approves it from the Dashboard's note; its link is never shown", async ({
+  browser,
+  page,
+}) => {
+  const people = seed.features["staff-reinvite"]!;
+  await joinAsStaff(page, people.manager);
+  const other = await (await browser.newContext()).newPage();
+  await joinAsStaff(other, people.bookkeeper);
+
+  // The manager makes the bookkeeper an admin, and adds the trust account's broker.
+  await settings(page, "Staff and roles");
+  await page.getByRole("checkbox", { name: "Demo Bookkeeper: Admin" }).click();
+  await expect(page.getByRole("checkbox", { name: "Demo Bookkeeper: Admin" })).toBeChecked();
+  await page.getByLabel("Name").fill("Demo Broker");
+  await page.getByRole("button", { name: "Add" }).click();
+  const brokerRow = page.getByRole("row").filter({ has: page.getByRole("checkbox", { name: "Demo Broker: Admin" }) });
+  await brokerRow.getByRole("button", { name: "Invite" }).click();
+  const first = page.getByRole("dialog", { name: "Invite Demo Broker" });
+  await first.getByLabel("Email to sign in with").fill("demo.broker@example.com");
+  await first.getByRole("button", { name: "Invite to sign in" }).click();
+  const link = await first.getByLabel("Invite link, Demo Broker").inputValue();
+  await first.getByRole("button", { name: "Close" }).click();
+  const broker = await (await browser.newContext()).newPage();
+  await joinAsStaff(broker, link.split("#")[1]!);
+  await broker.close();
+
+  // The broker lost their authenticator: the manager asks to invite them again. It waits.
+  await page.reload();
+  await brokerRow.getByRole("button", { name: "Invite" }).click();
+  const again = page.getByRole("dialog", { name: "Invite Demo Broker" });
+  await again.getByRole("button", { name: "Send a new invite" }).click();
+  await expect(again.getByText(
+    "Demo Broker signs in already, so another admin approves first, on Settings, Logins. Then it's emailed to demo.broker@example.com.",
+  )).toBeVisible();
+  await expect(again.getByLabel("Invite link, Demo Broker")).toHaveCount(0);
+  await again.getByRole("button", { name: "Close" }).click();
+  await settings(page, "Logins");
+  const waiting = page.getByRole("list", { name: "Invites waiting for a second admin" });
+  await expect(waiting.getByRole("listitem", { name: "Demo Broker" })).toContainText("Another admin approves it.");
+
+  // The other admin's Dashboard says so, with the server's own needs: its backups stopped.
+  await other.goto("/");
+  const notes = other.getByRole("list", { name: "For admins" });
+  await expect(notes).toContainText("Demo Manager asked to invite Demo Broker again: approve it on Logins.");
+  await expect(notes).toContainText("The books haven't been backed up in over a day");
+  await notes.getByRole("link", { name: "Open Logins" }).click();
+  const theirs = other.getByRole("list", { name: "Invites waiting for a second admin" }).getByRole("listitem", { name: "Demo Broker" });
+  await theirs.getByRole("button", { name: "Approve" }).click();
+  await expect(other.getByRole("alertdialog")).toContainText("Email Demo Broker a new invite at demo.broker@example.com?");
+  await other.getByRole("alertdialog").getByRole("button", { name: "Approve and email" }).click();
+  await expect(other.getByText(
+    "Invite emailed to demo.broker@example.com. Demo Broker signs in already, so its link isn't shown.",
+  )).toBeVisible();
+  await expect(other.getByRole("list", { name: "Invites waiting for a second admin" })).toHaveCount(0);
+
+  // A proxy the server doesn't trust (no PMS_TRUSTED_PROXIES here) is named to admins too.
+  await other.request.get("/api/me", { headers: { "X-Forwarded-For": "198.51.100.7" } });
+  await other.goto("/");
+  await expect(other.getByRole("list", { name: "For admins" })).toContainText("PMS_TRUSTED_PROXIES doesn't name");
+  await other.close();
+});
+
+test("a company tenant signs in with a second login of its own, invited from the tenant's page, to the same lease", async ({
+  browser,
+  page,
+}) => {
+  const people = seed.features["company-logins"]!;
+  await joinAsStaff(page, people.manager);
+  const ap = await (await browser.newContext()).newPage();
+  await joinPortal(ap, people.drew);
+  await expect(ap.getByRole("img", { name: /^Drew Sample, / })).toBeVisible();
+
+  await section(page, "Tenants");
+  await page.getByRole("row", { name: "Drew Sample", exact: true }).getByRole("link", { name: "Drew Sample" }).click();
+  const portal = part(page, "Portal");
+  await expect(portal).toContainText(`Signs in as ${people.emails.drew}`);
+  await portal.getByLabel("Email for another login").fill("drew.facilities@example.com");
+  await portal.getByRole("button", { name: "Invite another login" }).click();
+  const ask = page.getByRole("alertdialog");
+  await expect(ask).toContainText("Invite drew.facilities@example.com to sign in for Drew Sample too?");
+  await ask.getByRole("button", { name: "Send invite" }).click();
+  await expect(portal).toContainText("Invite emailed to drew.facilities@example.com.");
+  const link = await portal.getByLabel("Invite link, Drew Sample").inputValue();
+
+  const facilities = await (await browser.newContext()).newPage();
+  await joinPortal(facilities, link.split("#")[1]!);
+  await expect(facilities.getByRole("img", { name: /^Drew Sample, / })).toBeVisible();
+  // Each login sees the tenant's own lease: Aspen Row's Unit 1, at its rent.
+  for (const login of [facilities, ap]) {
+    await portalSection(login, "Lease", "Your lease");
+    await expect(login.locator("main")).toContainText("Aspen Row");
+    await expect(login.locator("main")).toContainText("$1,180.00");
+  }
+  await facilities.close();
+  await ap.close();
+
+  await page.reload();
+  const logins = part(page, "Portal").getByRole("list", { name: "Portal logins" });
+  await expect(logins.getByRole("listitem")).toHaveText([
+    `ActiveSigns in as ${people.emails.drew}`,
+    "ActiveSigns in as drew.facilities@example.com",
+  ]);
 });

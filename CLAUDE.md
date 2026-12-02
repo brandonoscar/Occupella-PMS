@@ -136,7 +136,8 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   sign-ins in 15 minutes is refused (429, Retry-After) whatever email it tries, and an address asks
   for at most 10 password resets an hour (`src/pms/api/throttle.py`, counted per process; an IPv6
   address counts as its whole /64, and a request from a proxy not in `PMS_TRUSTED_PROXIES` is
-  logged once per proxy, U-032, H-067). No
+  logged once per proxy and shown to admins on the Dashboard while heard from in the last hour,
+  `throttle.ProxiesSeen`, in the process's memory; U-032, H-067). No
   request sends more than 10 MB (`app.MAX_BODY`, 413, counted as it streams too): a 5 MB file as
   base64 fits. A comma in an amount from a file only separates thousands (`statements.read_amount`:
   "1234,56" is refused, never 123,456.00; a bank CSV whose amounts are all positive reads each
@@ -151,7 +152,20 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   minutes, updated in place and never audited, like `trust_login_secrets`). Accepting
   sets an argon2id password (and for staff an authenticator, TOTP); a new invite resets a
   password. Staff invite from the person's own page (staff from the staff page) and disable a
-  login from Settings, Logins, for good: its sessions end and it takes no new invite. `trust_login_secrets` is never audited.
+  login from Settings, Logins: its sessions end. An admin brings one back there (Enable, saying
+  why: `trust_login_enablings`, migration 20261116000500, U-010): its sessions stay ended, an
+  invite made before never opens and its old password signs in no more (`trust_login_in_use`:
+  a password accepted since, or a host's link), so it takes a new invite. An invite to a login
+  in use is only emailed or handed to the host, never returned (`InviteLink.url` none,
+  `sent_to`; with no email, refused in words; U-014), and accepting one emails its person
+  `password_changed`. Inviting again a staff member who signs in takes a second admin: the
+  first asks (`trust_staff_invite_requests`, 202), another approves once within seven days on
+  Logins or from the Dashboard's note (`trust_staff_invite_approvals`,
+  `src/pms/api/staff_invites.py`), and the invite, made then, names the approval
+  (`trust_invites.approval_id`, the database's check; the command line names nobody; U-015). A
+  tenant that is a company signs in with several logins, each its own email and invite
+  (`another`, from the tenant's Portal card), each seeing its leases; owners and staff keep one.
+  The AI role reads none of these. `trust_login_secrets` is never audited.
   Since migration 20261106000200 (the founder's scope of 2026-10-22) an owner or a tenant turns
   two-step sign-in on from their Profile (`src/pms/api/two_step.py`, `pages/TwoStepCard.tsx`): an
   authenticator of their own, on once its first code proves it, which ends their other sessions;
@@ -264,7 +278,11 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   emailed what failed (`email.write_admin_alert`, `trust_admin_alerts`, once per admin, kind and
   day; the AI role never reads them; q149): its nightly run (`nightly.run_all`, after logging it)
   or an email given up on after its fifth failed attempt (`email.deliver_pending`; an alert's own
-  email aside). No setting turns those off; nothing is written while the server sends no email.
+  email aside), or no good backup in 26 hours (`backup_failing`, by the nightly run; H-031:
+  `scripts/backup-daily.sh` records each run for every company in `trust_backup_runs` over psql
+  as the owner it dumps with, migration 20261116000510, `src/pms/backups.py`; a server that
+  records none says nothing; the Dashboard's For admins says so too). No setting turns those
+  off; nothing is written while the server sends no email.
   Who looks, where the logs are and how to restore: `docs/support.md`.
 - The portal (`frontend/`): React 19, Vite and Tailwind v4, following Occupella's `DESIGN.md`
   and looking like Occupella's app (founder, 2026-10-14): its light theme, a full-height
@@ -385,7 +403,8 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   owner's properties (`?owner=`), by `src/pms/api/reports.py`, the general ledger and trial
   balance by each account's property, migration 0101; and Export), and Settings at `/settings`: staff roles and signers at `/settings/staff`
   (`src/pms/api/staff.py`; an admin invites a staff member from their row), logins at
-  `/settings/logins` (read only, by status; Disable in a row's menu), the company at
+  `/settings/logins` (by status; Disable, or an admin's Enable, in a row's menu; staff invites
+  waiting for a second admin), the company at
   `/settings/setup` (`src/pms/api/company.py`: its name, address, logo and the fees new
   properties start with), the chart of accounts at `/settings/accounts` (below). The books'
   setup (`src/pms/api/setup.py`: plain inserts and the database's own write paths, nothing that
@@ -603,8 +622,9 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   `trust_prepare_bank_reconciliation`, `trust_approve_bank_reconciliation`,
   `trust_match_cutover_opening`, `trust_return_deposit`, `trust_pay_deposit_interest`, `trust_transfer_lease`, `trust_open_deposit_account`, `trust_propose_journal_entry`,
   `trust_post_journal_entry`, `trust_decline_journal_entry`, `trust_apply_assistance_payment`,
-  `trust_bill_back_utility`, `trust_refund_unapplied_cash`, `trust_cover_returned_payment`,
-  `trust_repay_company_advance` and `trust_close_year`, which run as the table owner (`trust_charge_rent_due`, `trust_enter_recurring_bills` and
+  `trust_bill_back_utility`, `trust_refund_unapplied_cash`, `trust_contribute_unapplied_cash`,
+  `trust_cover_returned_payment`, `trust_cover_take_back`, `trust_give_back_company_fees`,
+  `trust_repay_company_advance`, `trust_return_payout`, `trust_void_check` and `trust_close_year`, which run as the table owner (`trust_charge_rent_due`, `trust_enter_recurring_bills` and
   `trust_run_rent` run with the app's own grants). It can't call pgledger's posting functions: every posting it makes goes through
   `trust_post_transfers`, which takes an idempotency key, unique per PMC, so it is safe to
   retry: the same key returns the original transfers, and a different posting under it is
@@ -658,7 +678,8 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   terms differ take none until they agree; migration 0115, q044; staff set every owner's terms at
   once from the property's Set terms, `every_owner`);
   `trust_post_leasing_fee` once per lease; `trust_draw_owner` pays out the balance above the
-  reserve and unpaid bills, once per request key. All at READ COMMITTED.
+  reserve, unpaid bills and what the account owes the company back (below), once per request
+  key. All at READ COMMITTED.
 - Owners' fees (migration 0082, the founder's review q049 to q051): a company may have the
   nightly run take last month's management fees by itself from a day of the month
   (`trust_management_fee_settings`: append-only, the latest row holding, naming who changed it;
@@ -732,6 +753,20 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   (`trust_payout_file_downloads`), and an ACH file taken already comes again only when asked
   again (`?again=true`; the page's Download again asks first: a bank pays a file uploaded twice). The PMS moves no money: the company's bank does. All
   append-only; the AI role reads no bank account, ACH detail or download.
+- Payouts that come back (migration 20261116000400, P-115, P-116, P-121, `pages/PayoutsSent.tsx`):
+  the owner's Financials (Draws), Pay owners, Pay bills and a bill's Payments list each payout
+  (`GET /api/payouts/sent`) with its ⋯ menu. An ACH payout the bank returned
+  (`trust_return_payout`, `/api/payouts/draws|bill-payments/<transfer>/returned`) comes back from the
+  cash to where it left, dated that day, with why, once per payout (`trust_payout_returns`): a
+  draw into the owner's account, whose Payouts card and Pay owners then flag them until their bank
+  account or way of being paid is recorded again (an ACH draw to them takes `bank_checked`); a bill
+  payment into the vendor's account, the bill owed again by it (`trust_bill_paid` leaves out a
+  payment that came back: the bill's status, Pay bills, the unpaid bills, vendor directory and 1099
+  reports). Void check (`trust_void_check`, `.../void-check`) voids every payout on that check
+  (`trust_check_voids`): reissued, each takes `trust_next_check_number` (never a number used
+  before) and no money moves, its run's check printing again under it (`?number=`); not reissued,
+  its money comes back as a return's does. Both take disburse and the account's signers, and a
+  payout's number today is `trust_payout_check_number`. Append-only; the AI role reads both tables.
 - Receive payment and the lease money rules (migration 0154, `docs/adr/0010-design-pass.md` phase
   1c): one panel (`pages/ReceivePayment.tsx`) from the rent roll, a lease's page and a housing
   authority's page takes a tenant's payment or an authority's check split across its leases (it
@@ -975,8 +1010,13 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   exactly zero (`trust_company_advances`). The owner owes it back (`trust_company_advance_owed`,
   on their page and portal) until staff who hold disburse take it from their account into the
   company's fee account, never more than is owed (`trust_repay_company_advance`,
-  `trust_company_advance_repayments`); draws don't hold it back. No charge is matched to an
-  advance. Append-only, audited; the AI role reads both tables.
+  `trust_company_advance_repayments`). Draws hold it back as they hold unpaid bills (migration
+  20261116000200): `trust_draw_owner` refuses a draw past it, and what the owners page, Pay
+  owners, the Dashboard and `trust_prepare_owner_draws` show as available leaves it out, never
+  below zero. No charge is matched to an advance. What a refund or a part return leaves an owner
+  short is covered the same way (`trust_cover_take_back`, migration 20261116000100: the advance
+  kept under the refund's key, or the payment's for a return, checked at commit to take the
+  account to exactly zero). Append-only, audited; the AI role reads both tables.
 - Recurring bills: a bill that comes every month (`trust_recurring_bills`: vendor, owner's
   property account, amount, day of the month 1 to 28, first day; an end row stops it).
   `trust_enter_recurring_bills` enters each month's bill through a day, under the vendor
@@ -1091,7 +1131,10 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   `PMS_STRIPE_WEBHOOK_SECRET`, serving only a server that holds one company, as they are one
   account paying out to one trust account; "fake" for development and CI, whose own page
   `/pay/fake#<id>` says what the bank did; none by default; `pms.payments.Resolver` picks per
-  company),
+  company and trust bank account, `for_bank`: keys, the company's or the server's, are one Stripe
+  account paying out to one bank account, so with several operating accounts they take only the
+  payments of the one an admin chose in Company setup, `trust_payment_key_banks`, migration
+  20261116000600, P-034; the others none, "no stripe account"),
   by bank (ACH) only for now; the PMS never sees an account number. A company turns it on in
   Company setup and chooses who pays the partner's fee on a bank payment
   (`trust_payment_settings`: append-only, the latest holding, naming who; the company, from its
@@ -1149,12 +1192,25 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   `src/pms/api/connect.py`, `src/pms/api/disputes.py`): on a server with a platform (`PMS_CONNECT`:
   "stripe" with `PMS_STRIPE_CONNECT_SECRET_KEY` and `PMS_STRIPE_CONNECT_WEBHOOK_SECRET` from the
   environment, never stored; "fake" for development and CI, refused over https; none by default) an
-  admin connects the company's own Stripe account from Company setup (Connect Stripe: a Standard
-  account by its controller properties, then Stripe's hosted onboarding, back to Company setup,
-  which asks Stripe where it stands; `trust_connected_accounts`, the latest holding, a row with none
-  disconnecting it, an account one company's; `trust_connected_account_states`, the latest by
-  Stripe's time). Once Stripe says it takes charges its payments go through it
-  (`connect.ConnectResolver`; else the company's own keys or the server's partner, as before): a
+  admin connects a Stripe account of the company's own for each operating trust bank account
+  (migration 20261116000600, the founder, 2026-11-15, P-034), from that account's page (Payments
+  online; Company setup lists each), Connect Stripe: a Standard account by its controller
+  properties, then Stripe's hosted onboarding, back to the bank account's page, which asks Stripe
+  where it stands; `trust_connected_accounts`, the latest of each bank account holding, a row with
+  none disconnecting it, an account one company's and one bank account's, ever (a company's one
+  account from before was attached to its oldest operating account);
+  `trust_connected_account_states`, the latest by Stripe's time. A payment (a tenant's, an
+  autopay's, an owner's, a refund's) goes through the Stripe account of the trust bank account its
+  money goes to (the lease's property's owners', the owner's account's), never another's (the
+  trigger on `trust_connected_payments`, which names the bank account), and only while Stripe pays
+  out to it (P-169): the payout bank's last four, as Stripe shows it (`external_accounts`; NOT
+  VERIFIED a platform sees a Standard account's) or, where it never does, as an admin confirms it
+  from the Stripe dashboard (`trust_connected_payout_banks`), against the trust account's own,
+  kept on its page (`trust_bank_last_fours`; `trust_connected_payout_ok`), asked again on refresh,
+  `account.updated` and each night; while they differ or either is unknown its payments take none
+  ("payout bank doesn't match"), its page and Company setup say so and an admin's Dashboard lists it
+  (`payout_banks`). Once Stripe says it takes charges and pays out there its payments go through it
+  (`connect.ConnectResolver`; else the keys or the server's partner that pay out to it): a
   tenant pays by bank or card, an owner adds money by either, an autopay saves either, each a
   direct charge on the company's account (`Stripe-Account`) with Occupella's fee as its application
   fee (`platform_fee` on the payment; `PMS_CONNECT_FEE_ACH`, `PMS_CONNECT_FEE_CARD`:
@@ -1170,9 +1226,33 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   /api/payments/connect/webhook`) maps each report's `account` to its company (404 for none),
   books nothing from another account or the other mode, and a live server refuses the platform's
   test key. Disconnecting stops the autopays saved at the account ('account changed', emailed).
-  `trust_connected_payments` names the account each payment started on. All append-only; the AI
-  role reads the card fee choice and the disputes, never an account, its state or which a payment
-  used.
+  `trust_connected_payments` names the account each payment started on. A dispute for part of a
+  payment, through Connect or keys alike, takes back only its part (`payments.disputed_part`, the
+  return's `returned_amount`; rent.take_back, the NSF fee charged), and the Dashboard lists it
+  until it closes (`part_disputes`; P-167). All append-only; the AI role reads the card fee choice
+  and the disputes, never an account, its state or which a payment used.
+- Refunds (migration 20261116000100, `src/pms/api/refunds.py`, the founder, 2026-11-15: refunds
+  happen in Occupella, never in Stripe's dashboard): staff refund a payment online, all or part,
+  never more than is left (`POST /api/payments/refunds`: a lease's payment's ⋯ menu and its
+  ledger line, `pages/RefundForm.tsx`; an owner's Financials, Paid in online), confirming the
+  amount; the partner the payment went through refunds it (`payments.Refunds`: Stripe's POST
+  /v1/refunds on its PaymentIntent under a retry key from the request id, through Connect on its
+  account with `refund_application_fee=false`, Occupella keeping its fee as Stripe keeps its own;
+  the fake partners at once). `trust_refunds` (the request, naming who, the disburse role and the
+  account's signers, never more with the others not failed and what came back than was paid) and
+  `trust_refund_outcomes` (succeeded or failed, once): the books move only once it succeeded, by
+  its report (refund.*, charge.refunded; a refund made in Stripe's dashboard is recorded the same
+  way, naming nobody, P-028) or the nightly look-up, once, under 'refund/<id>': through the cash
+  that took it, the payment's prepaid rent first, then what it paid of the lease's charges, the
+  most recent first or those staff chose (`rent.take_back`, the matches reversed, so they are
+  owed again), then its prepaid rent used since; the tenant's processing fee last, from the
+  company's fee account; no NSF fee. An owner short is refused in words unless staff had the
+  company cover it; an owner's own payment comes back out of their account, never covered
+  (P-061). What the books can't take yet waits on Banking (`refund`, `refund fee`); one, or a part
+  return, of more than they still hold of the payment (its prepaid rent given back at move-out)
+  is kept, moves nothing and waits saying so (`books_hold`; staff get a 409 in words, P-181).
+  The receipt, the tenant ledger (a line 'refund') and the tenant's email (`payment_refund`,
+  while the server sends email) say so. Append-only, audited; the AI role reads both tables.
 - Autopay (migration 0151, `src/pms/autopay.py`, `src/pms/api/autopay.py`, ADR 0009): a tenant
   sets up autopay of a lease from the portal (Autopay), a fixed amount each month or the balance
   due up to an amount they set (`trust_autopay`), and saves the bank account it pays from on the
@@ -1240,8 +1320,9 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   by check with its number or ACH, with a receipt) and void bills, ask an owner for what a Short
   bill needs, run recurring bills, record owner draws and contributions, and take management and
   leasing fees, each through its `trust_*` write path. What the owners page shows as available
-  is what a draw of everything takes: the balance less the reserve and the unpaid bills, which
-  it counts as `trust_unpaid_bills` does (the app may not call it). Draws and contributions
+  is what a draw of everything takes: the balance less the reserve, the unpaid bills, which
+  it counts as `trust_unpaid_bills` does (the app may not call it), and what is owed back to the
+  company. Draws and contributions
   carry a request id the page makes, so a retry pays nothing twice; Pay owners keys each draw by
   its run and account. How a payout left trust (`trust_payout_methods`, migration 0068: check or
   EFT, once per owner draw or bill paid of the PMC, append-only) describes money already moved.
@@ -1252,7 +1333,13 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   total; a line or a transfer is in at most one match not undone (`trust_unmatch_bank_lines`),
   and neither changes a period already approved. `trust_report_bank_reconciliation` shows a
   day's end; `trust_prepare_bank_reconciliation` prepares a period only when no line up to it is
-  missing from the books. All append-only. The three-way reconciliation report adds what had
+  missing from the books. All append-only. Since migration 20261116000410 (P-130) Import statement
+  asks first, saying what the file brings in (`POST /api/reconcile/statements/preview`), and staff
+  remove the latest statement, imported by mistake, from its row's menu with why
+  (`trust_bank_statement_removals`, `/api/reconcile/statements/<id>/remove`), while none of its
+  lines is matched and no approved reconciliation covers it: the statement trigger, matching, the
+  worksheet, preparing and approving read only the statements kept, and its file may come in
+  again (a file kept once, checked by the trigger). The three-way reconciliation report adds what had
   not cleared by a period's last day to its statement balance and lists it, from that day's
   bank reconciliation (migration 0050); without an imported statement of that day it says so.
   Bank deposits (migration 0078, `src/pms/api/bank_deposits.py`, the account's Deposits tab):
@@ -1336,6 +1423,16 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   their forwarding address (their contact mailing address) carrying the receipts and the lease's
   move-out photos (`src/pms/deposit_statement.py`, pypdf), downloaded by staff or the tenant and
   emailed (`deposit_statement`, its PDF made when sent; again after a receipt comes in).
+  Since migration 20261116000300 (the founder, 11/15, D-129; `src/pms/deposit_deadline.py`,
+  `src/pms/api/commercial.py`) a property is residential or commercial from a day
+  (`trust_property_uses`, its page, area setup; residential with none), a lease commercial when
+  its property is on its last day. A commercial lease's deposit is due back its own return days
+  after its last day (`trust_lease_deposit_return_days`, set in Add lease or on its page; none on
+  file keeps the strictest rule and says so); a residential lease's 14 or 10 days count from the
+  day its tenants left: the earliest of its last day, the day staff enter at Move-out's end
+  (`trust_lease_vacate_days`, within the lease, not after today) and the latest notice's day of a
+  tenant still on it, once past. Move-outs, the Dashboard and the statement say how it counted.
+  All append-only, naming who; the AI role reads them.
 - Deposit interest (migration 0122, q041, `docs/law.md`): a property's yearly rate on its deposits
   from a day (`trust_deposit_interest_terms`, as late fee terms; 0 earns none; set on its page,
   `POST /api/setup/deposit-interest`). Each day's deposit earns the day's rate over the days in its
@@ -1542,8 +1639,18 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   at move-out (`trust_return_deposit`) pays a company-kept fee into the company's fee account too,
   the owner balance sheet leaves such a fee out of what tenants owe the owner, and a lease end's
   credit on one comes off that fee first, as a waiver does, never the owner's rent
-  (`trust_open_charges` and the reports that write it out); what it can't take off a fee already
-  paid still comes off the rent (docs/edge-cases.md, M-153). Twelve starting kinds of fee
+  (`trust_open_charges` and the reports that write it out). What it can't take off a fee already
+  paid the company gives back (migration 20261116000220, docs/edge-cases.md M-153, GitHub issue
+  #1): `trust_end_lease` calls `trust_give_back_company_fees`, which moves it from the fee account
+  the fee was paid into to the tenant's prepaid rent there (the tenant staying on the lease first,
+  on the company's day; `trust_company_fee_givebacks`, `trust_company_fees_owed_back`), so the
+  owner's rent stays whole and move-out uses or returns it (M-072). A fee account that no longer
+  holds it all gives none: its credit comes off the rent as before until the lease's page has
+  staff give it back (`/api/rent/leases/<id>/company-fees-back`, area rent), the company's own
+  deposit of what is short going in first, never more: the books record only money in the bank.
+  What was given back is paid out of the credit, as a bounce puts a payment back: the open
+  charges, what a lease owes, the delinquency, owner balance sheet and rent roll count it, and
+  the tenant ledger shows it ("fee given back"). The AI role reads the table. Twelve starting kinds of fee
   (migration 20261106000225: the company keeps the resident benefit package and the lease
   initiation, renewal, lease change and admin fees; the owner the rest) and 49 starting expense
   accounts. `trust_report_chart_of_accounts` lists the chart (as the owner, so the AI calls no
@@ -1557,9 +1664,15 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   (`trust_unapplied_applications`: a payment `rent.record_payment` posts from the unapplied account
   as Receive payment does, rent first, the rest prepaid rent, its tenants emailed its receipt; it
   never bounces from the lease) or refund it (`trust_refund_unapplied_cash`: out through the cash,
-  a payout taking disburse and the account's signers, `trust_unapplied_refunds`), never past what
-  is left (`trust_unapplied_left`), each safe to retry, the two waiting for each other on the
-  receipt's lock (`unapplied.lock_receipt`). `trust_approve_bank_reconciliation` refuses
+  a payout taking disburse and the account's signers, `trust_unapplied_refunds`) or, when it was
+  an owner's money, record it as their contribution to one of their property accounts in the same
+  trust bank account (`trust_contribute_unapplied_cash`, migration 20261116000210, GitHub issue
+  #21: from the unapplied account into theirs, an owner contribution of its own kind,
+  `trust_owner_contributions` and `trust_unapplied_contributions`; `POST
+  /api/payables/contributions/unapplied/<receipt>`, area owners, as Record contribution: it raises
+  what may be drawn out to the owner and pays no tenant's charge; no disburse, nothing leaves
+  trust), never past what is left (`trust_unapplied_left`), each safe to retry, the three waiting
+  for each other on the receipt's lock (`unapplied.lock_receipt`). `trust_approve_bank_reconciliation` refuses
   while any is held in the account, and the three-way reconciliation shows it as "of which
   unapplied cash" after the beneficiary ledgers. Append-only, audited; the AI role reads them.
 - Deposits the owner holds (migration 20261106000241, `src/pms/api/owner_held.py`): a tenant's
@@ -1640,7 +1753,9 @@ each API operation belongs to one, and e2e fails a feature whose browser tests s
   was returned. Their deposit moves, all of it, inside the security-deposit account to a tenant
   who stays, or stays under their name until the lease's deposit is returned; one on another
   lease still keeps it with that lease. A tenant who left gets no reminder or late notice, files
-  nothing more under the lease in the portal (they still read it), holds no prepaid rent a
+  nothing more under the lease in the portal (they read it only up to their day: its ledger,
+  charges, payments, files, notices, requests, renewals and announcements after it read as not
+  there, their own receipts and deposit staying; U-100), holds no prepaid rent a
   payment brings, and a renewal leaves them out. Others living there (`trust_lease_occupants`),
   pets and assistance animals (`trust_lease_pets`: no pet rent, fee or deposit for an assistance
   animal), vehicles (`trust_lease_vehicles`) and guarantors (`trust_lease_guarantors`) are kept on

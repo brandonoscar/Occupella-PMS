@@ -304,6 +304,11 @@ paid AS (
         UNION ALL
         SELECT r.reversal_id, -r.amount
         FROM trust_payment_reversals AS r WHERE r.charge_id = c.id
+        UNION ALL
+        -- A lease end's credit of a fee the company keeps, given back as prepaid rent (migration
+        -- 20261116000220): paid out, as trust_open_charges counts it.
+        SELECT g.transfer_id, -g.amount
+        FROM trust_company_fee_givebacks AS g WHERE g.charge_id = c.id
     ) AS m
     JOIN pgledger_transfers AS tr ON tr.id = m.transfer_id
     JOIN days AS d ON tr.event_at < d.cutoff
@@ -409,7 +414,10 @@ SELECT (coalesce(
      WHERE r.bank_account_id = b.id AND r.approved_at < %(cutoff)s),
     b.opened_at,
     (SELECT min(s.first_day)::timestamp AT TIME ZONE 'UTC' FROM trust_bank_statements AS s
-     WHERE s.bank_account_id = b.id AND s.imported_at < %(cutoff)s)
+     WHERE s.bank_account_id = b.id AND s.imported_at < %(cutoff)s
+       -- Not one removed by then (migration 20261116000410).
+       AND NOT EXISTS (SELECT 1 FROM trust_bank_statement_removals AS x
+                       WHERE x.statement_id = s.id AND x.created_at < %(cutoff)s))
   ) AT TIME ZONE 'UTC')::date
 FROM trust_bank_accounts AS b WHERE b.id = %(bank)s
 """

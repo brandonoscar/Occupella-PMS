@@ -6,6 +6,52 @@ is made and taken: docs/release.md. Installing for the first time: docs/install.
 
 ## Unreleased
 
+- **Refunds happen in the PMS.** Staff refund a tenant's or an owner's payment online, all or
+  part, from the lease or the owner's Financials. The PMS asks Stripe (the company's keys, the
+  server's or the connected account the payment started on) and books the refund only once Stripe
+  says it succeeded: the payment's prepaid rent first, then the most recent charges it paid, or
+  those staff pick. An owner's account the refund would leave short is covered by the company if
+  staff say so, exactly the shortfall. A refund made in Stripe's dashboard is booked the same way
+  when Stripe reports it (P-028), a failed one moves nothing, and a card dispute for part of a
+  payment takes back only that part (P-167). The receipt, the tenant ledger and an email to the
+  tenant say so. Migration `20261116000100`.
+- **Owners' money.** A draw holds back what the owner owes the company for a covered bounce, as
+  it holds back unpaid bills (migration `20261116000200`). Unapplied cash that was an owner's
+  money all along becomes their contribution from Banking (migration `20261116000210`). When a
+  lease ends early after the tenant paid a fee the company keeps, the company gives back the
+  unused days as the tenant's prepaid rent and the owner's rent stays whole; once the company has
+  taken its fees out of trust, staff deposit the company's money first (M-153, migration
+  `20261116000220`).
+- **Commercial leases.** A property is residential or commercial from a day, and a commercial
+  lease sets its own deposit return days. A residential deadline keeps the strictest rule found
+  (14 days, 10 owing nothing), now counted from the day the tenants actually left (D-129). A
+  tenant who left a lease others stay on reads it in the portal only up to their day (U-100).
+  Migration `20261116000300`.
+- **Payouts that come back.** Staff record an owner's ACH draw or a vendor's ACH payment returned
+  by the bank: the money comes back to the owner's account or reopens the bill, and the owner is
+  flagged until their bank details are checked (P-115, P-116). A printed check is voided and
+  reissued under the next number, or voided alone to put its money back (P-121). The latest
+  bank statement, with nothing matched, can be removed, and Import statement shows the file's
+  days, lines and balances before it goes in (P-130). Migrations `20261116000400`,
+  `20261116000410`.
+- **Logins.** An admin brings a disabled login back, saying why (U-010). An invite to someone who
+  already signs in is only emailed, never shown as a link, and they're told their password changed
+  (U-014). Inviting a signed-in staff member again takes a second admin's approval (U-015). A
+  tenant can have several logins, each with its own email, for a company's accounts payable and
+  facilities staff. Admins see on the Dashboard, and are emailed, when backups stop (H-031) and when
+  a proxy the server doesn't trust sends forwarded addresses (H-067). Migrations
+  `20261116000500`, `20261116000510`.
+- **One Stripe account per trust bank account.** Each operating trust bank account connects its
+  own Stripe account from its page, and every online payment, autopay and refund goes only through
+  the Stripe account of its own trust bank account (P-034). With several operating accounts, a
+  company's own Stripe keys take only the payments of the account an admin picks. Online payments
+  stop for a trust account while Stripe pays out to another bank, or while that isn't known; the
+  bank page, Company setup and the admins' Dashboard say so (P-169). Migration `20261116000600`.
+  **Upgrade:** a company's connected Stripe account is attached to its oldest operating trust
+  account, and takes no online payments until staff record that account's last four digits and
+  Stripe, or an admin, confirms it pays out there.
+- **CI.** The pull request's property tests run in three shards instead of two, and the nightly
+  property tests in five instead of four, each held to the same share of its time limit.
 - **Money: a bounce after the owner's money has gone out** (docs/edge-cases.md M-060, #232).
   Staff can have the company cover the owner's shortfall from its own money as the bounce is
   recorded, exactly the shortfall and once per returned payment; the owner's page and portal show

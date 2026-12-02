@@ -2,7 +2,8 @@
 20261106000240 and 20261106000241; src/pms/api/unapplied.py, src/pms/api/owner_held.py).
 
 Hypothesis charges a lease rent, records tenants' payments, receives unapplied cash, applies it
-(all or part) to the lease and refunds it (all or part), records the owner's draws, and records
+(all or part) to the lease, refunds it (all or part) and records it (all or part) as the owner's
+contribution (migration 20261116000210), records the owner's draws, and records
 deposits the owner holds outside trust and what the owner returned of them, in any order, through
 the API's own routes and write paths.
 
@@ -11,7 +12,8 @@ Invariants checked after every step (ci/registry.toml maps them to this test):
     in, every refund and draw out) is the book cash, which is the sum of every other ledger
     account in it, the unapplied cash account included: every trust bank account ties out;
   - the unapplied cash account holds what is left of the receipts, never below zero: each
-    receipt less what of it was applied or refunded;
+    receipt less what of it was applied, refunded or recorded as the owner's, and what was
+    recorded as the owner's is their contributions from it, moving no cash;
   - a deposit the owner holds is never in trust: the security-deposit account's cash and
     deposits stay as they were whatever is recorded, and recording or settling one moves no money.
 
@@ -82,6 +84,7 @@ class HeldMoneyMachine(RuleBasedStateMachine):
         self.cash = ZERO
         self.receipts: dict[str, Decimal] = {}
         self.held: dict[str, bool] = {}
+        self.to_owner = ZERO
         self.deposit_books = self.balances_of(pmc.deposit_bank_id)
 
     # --- the books ---------------------------------------------------------------------------
@@ -189,6 +192,32 @@ class HeldMoneyMachine(RuleBasedStateMachine):
         self.receipts[receipt] = left - Decimal(done.amount)
         self.cash -= Decimal(done.amount)
 
+    @rule(place=st.integers(0, 50), share=SHARE)
+    def it_was_the_owners_money(self, place, share):
+        if not self.receipts:
+            return
+        receipt = sorted(self.receipts)[place % len(self.receipts)]
+        left = self.receipts[receipt]
+        amount = part_of(left, share)
+        try:
+            with self.staff.as_staff(self.payer) as session:
+                done = unapplied.to_owner(
+                    session,
+                    self.conn,
+                    uuid.UUID(receipt),
+                    unapplied.ToOwner(
+                        request_id=uuid.uuid4(), account=self.pmc.owners[0].account, amount=amount
+                    ),
+                )
+        except HTTPException as refused:
+            # Nothing left of it: none to record, or a cent more than is left.
+            assert left == 0 and refused.status_code == 409, refused.detail
+            event("nothing left to record as the owner's")
+            return
+        assert Decimal(done.amount) == (left if amount is None else amount)
+        self.receipts[receipt] = left - Decimal(done.amount)
+        self.to_owner += Decimal(done.amount)
+
     @rule(share=SHARE)
     def the_owner_draws(self, share):
         owner = self.pmc.owners[0].account
@@ -269,6 +298,13 @@ class HeldMoneyMachine(RuleBasedStateMachine):
         ).fetchone()
         held = ZERO if found is None else found[0]
         assert held == sum(self.receipts.values(), ZERO)
+        contributed = self.conn.execute(
+            "SELECT coalesce(sum(c.amount), 0) FROM trust_unapplied_contributions AS u"
+            " JOIN trust_owner_contributions AS c ON c.transfer_id = u.transfer_id"
+            " WHERE u.pmc_id = %s",
+            (self.pmc.pmc_id,),
+        ).fetchone()[0]
+        assert contributed == self.to_owner
         assert all(left >= 0 for left in self.receipts.values())
         for receipt, left in self.receipts.items():
             assert (

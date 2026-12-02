@@ -238,6 +238,34 @@ def test_staff_take_the_owners_repayment_once_and_never_more_than_is_owed(client
     assert balance(conn, pmc.pmc_income) == Decimal("110.00")
 
 
+def test_pay_owners_holds_back_what_the_owner_owes_the_company(client, conn, staff, short, pmc):
+    # (migration 20261116000200): what the owner owes back stays in the account.
+    ok(short.bounce(client, cover_shortfall=True, request_id=uuid.uuid4()))
+    contribute(conn, pmc.pmc_id, short.owner, "in-1", "500.00", datetime.now(UTC))
+    assert owner_account(client, pmc)["available"] == "390.00"
+
+    def pay(amount):
+        return client.post(
+            "/api/payables/draws/batch",
+            json=body(
+                request_id=uuid.uuid4(),
+                on=TODAY,
+                method="check",
+                payouts=[{"account": short.owner, "amount": amount}],
+            ),
+        )
+
+    refused(
+        pay("400.00"),
+        409,
+        "Owner 1, Property 1: only $390.00 is available to draw (the balance less the $0.00"
+        " reserve and $110.00 owed back to the company); $400.00 is more than that",
+    )
+    ok(pay("390.00"))
+    assert balance(conn, short.owner) == Decimal("110.00")
+    assert owner_account(client, pmc)["available"] == "0.00"
+
+
 @pytest.mark.parametrize(
     "more",
     [{"amount": "-5.00"}, {"amount": "0"}, {"amount": "1.005"}, {"account": None}, {"on": "soon"}],

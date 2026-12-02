@@ -4,6 +4,7 @@ import type { Offer } from "./offers";
 import type { Bill } from "./payables";
 import {
   applicationLine, billLine, daysBetween, insuranceLine, journalLine, lateLine, monthEndLine, monthLabel, offerLine,
+  serverNotes,
 } from "./today";
 
 const BILL: Bill = {
@@ -102,5 +103,45 @@ describe("today", () => {
       vendor_id: "v1", vendor: "Vendor 1", coverage: "general liability", expires_on: "2026-07-15",
       standing: "expires in 15 days",
     })).toBe("Vendor 1, general liability: expires in 15 days (07/15/2026)");
+  });
+});
+
+describe("serverNotes", () => {
+  const quiet = {
+    on: "2026-11-15", late_rent: [], bills_due: [], unreconciled: [], applications: [], unsigned_offers: [],
+    journal_waiting: [], vendor_insurance: [], company_fees: [], signers: [], renters_insurance: [],
+    deposits_to_receive: [], deposits_to_return: [],
+  };
+
+  it("says nothing on a quiet server, or to staff who aren't admins", () => {
+    expect(serverNotes(quiet)).toEqual([]);
+    expect(serverNotes({ ...quiet, backup_stale: null, untrusted_proxies: [], staff_invites_waiting: [] })).toEqual([]);
+  });
+
+  it("says backups stopped, a proxy to name and invites to approve, in words (H-031, H-067, U-015)", () => {
+    const notes = serverNotes({
+      ...quiet,
+      backup_stale: { last_good_at: "2026-11-13T07:00:04Z", failed: "the backup of 2026-11-14 failed" },
+      untrusted_proxies: ["10.20.30.40"],
+      staff_invites_waiting: [
+        { id: "r1", login_id: "l1", staff_id: "s1", name: "Broker 1", email: "b@example.com", asked_by: "Admin 2",
+          asked_at: "2026-11-15T10:00:00Z", yours: false },
+        { id: "r2", login_id: "l2", staff_id: "s2", name: "Clerk 1", email: "c@example.com", asked_by: "Admin 1",
+          asked_at: "2026-11-15T10:00:00Z", yours: true },
+      ],
+    });
+    expect(notes.map((n) => [n.text, n.href])).toEqual([
+      ["The books haven't been backed up in over a day: the last good backup finished 11/13/2026. The latest one"
+        + " said: the backup of 2026-11-14 failed. Whoever runs the server looks at the backup service's log"
+        + " (docker compose logs backup).", undefined],
+      ["Requests come through a proxy at 10.20.30.40 that PMS_TRUSTED_PROXIES doesn't name, so every visitor behind"
+        + " it counts as that one address: one person's failed sign-ins lock out everyone. Whoever runs the server"
+        + " names it in PMS_TRUSTED_PROXIES and starts it again.", undefined],
+      ["Admin 2 asked to invite Broker 1 again: approve it on Logins.", "/settings/logins"],
+      ["Admin 1 asked to invite Clerk 1 again: another admin approves it on Logins.", "/settings/logins"],
+    ]);
+    expect(serverNotes({ ...quiet, backup_stale: { last_good_at: null, failed: null } })[0]?.text)
+      .toBe("The books haven't been backed up in over a day: no backup has worked yet. Whoever runs the server looks"
+        + " at the backup service's log (docker compose logs backup).");
   });
 });

@@ -211,6 +211,11 @@ def test_a_quiet_day_shows_nothing(client, conn, staff, pmc):
         "drafts_waiting": [],
         "rent_not_posted": None,
         "autopays_moved": [],
+        "part_disputes": [],
+        "backup_stale": None,
+        "untrusted_proxies": [],
+        "staff_invites_waiting": [],
+        "payout_banks": [],
     }
 
 

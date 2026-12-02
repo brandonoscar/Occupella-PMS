@@ -14,6 +14,7 @@ from decimal import Decimal
 from uuid import uuid4
 
 import pytest
+from helpers import connect_bank, make_pmc
 
 from pms import connect, payments
 
@@ -462,8 +463,8 @@ def test_the_fake_platforms_pages_are_the_pms_own():
     assert (
         fake.onboarding_link(
             account,
-            "http://x.test/settings/setup?connect=again",
-            "http://x.test/settings/setup?connect=back",
+            "http://x.test/bank-accounts/b1?connect=again",
+            "http://x.test/bank-accounts/b1?connect=back",
         )
         == f"http://x.test/pay/fake-connect#{account}"
     )
@@ -839,3 +840,70 @@ def test_reports_a_connected_account_cant_act_on_read_as_nothing_or_as_stripes_f
     answers[("GET", "/payment_intents/pi_Other")] = {"id": "pi_Other", "metadata": {}}
     dispute = {"id": "du_Other", "payment_intent": "pi_Other", "status": "needs_response"}
     assert partner.read(report("charge.dispute.created", dispute)) == []
+
+
+# --- where a connected account pays out (docs/edge-cases.md P-169) ---------------------------
+
+
+def test_the_payout_bank_is_the_default_usd_bank_account_or_none_or_unseen():
+    bank = {"object": "bank_account", "currency": "usd", "last4": "1111"}
+    default = {**bank, "last4": "2222", "default_for_currency": True}
+    card = {"object": "card", "last4": "4242", "default_for_currency": True}
+    euros = {"object": "bank_account", "currency": "eur", "last4": "3333"}
+    assert connect.payout_bank({"data": [bank, default, card]}) == (True, "2222")
+    assert connect.payout_bank({"data": [card, euros, bank]}) == (True, "1111")
+    # Shown, with no bank account in dollars: Stripe says it has none.
+    assert connect.payout_bank({"data": [card, euros, {"object": "bank_account"}]}) == (True, None)
+    assert connect.payout_bank({"data": []}) == (True, None)
+    # Not shown at all (NOT VERIFIED whether a platform is shown a Standard account's).
+    assert connect.payout_bank(None) == (False, None)
+    assert connect.payout_bank({"object": "list"}) == (False, None)
+    state = connect.account_state(
+        {"id": "acct_Synthetic0001", "external_accounts": {"data": [default]}},
+        None,
+        datetime.now(UTC),
+    )
+    assert (state.payout_seen, state.payout_last4) == (True, "2222")
+
+
+def test_asking_stripe_for_an_account_reads_its_payout_bank_or_its_list_of_them(calls):
+    answers, made = calls
+    platform = connect.StripePlatform(PLATFORM_KEY, WEBHOOK)
+    shown = {"object": "bank_account", "currency": "usd", "last4": "6789"}
+    answers[("GET", "/accounts/acct_Shown0001")] = {
+        "id": "acct_Shown0001",
+        "charges_enabled": True,
+        "external_accounts": {"data": [shown]},
+    }
+    state = platform.state("acct_Shown0001")
+    assert (state.charges_enabled, state.payout_seen, state.payout_last4) == (True, True, "6789")
+    assert [call["path"] for call in made] == ["/accounts/acct_Shown0001"]
+    # The account without its external accounts: its list of bank accounts is asked for.
+    made.clear()
+    answers[("GET", "/accounts/acct_Listed001")] = {"id": "acct_Listed001"}
+    answers[("GET", "/accounts/acct_Listed001/external_accounts")] = {"data": [shown]}
+    state = platform.state("acct_Listed001")
+    assert (state.payout_seen, state.payout_last4) == (True, "6789")
+    assert made[1]["form"] == [("object", "bank_account"), ("limit", "10")]
+    # Stripe refusing the platform that list: the state stands, the payout bank unseen.
+    answers[("GET", "/accounts/acct_Hidden001")] = {"id": "acct_Hidden001"}
+    answers[("GET", "/accounts/acct_Hidden001/external_accounts")] = payments.PartnerFailed(
+        "Stripe refused GET: HTTP 403"
+    )
+    state = platform.state("acct_Hidden001")
+    assert (state.account, state.payout_seen, state.payout_last4) == ("acct_Hidden001", False, None)
+
+
+def test_a_payment_whose_trust_account_isnt_known_goes_through_no_connected_account(conn):
+    """A lease whose payment staff place (several owner accounts, no shares) has no trust bank
+    account to go to: no connected account takes it; only the fake partner, which moves no
+    money, would (docs/edge-cases.md P-034)."""
+    pmc = make_pmc(conn)
+    connect_bank(conn, pmc.pmc_id, pmc.operating_bank_id, f"fake_acct_{uuid4().hex[:16]}")
+    with_fake = connect.ConnectResolver(payments.FakePartner(), connect.FakePlatform(), {})
+    assert with_fake.for_bank(conn, pmc.pmc_id, None).name == "fake"
+    assert connect.is_connected(with_fake.for_bank(conn, pmc.pmc_id, pmc.operating_bank_id))
+    hosted = connect.ConnectResolver(None, connect.FakePlatform(), {})
+    assert hosted.for_bank(conn, pmc.pmc_id, None) is None
+    assert hosted.why_bank(conn, pmc.pmc_id, None) == "no stripe account"
+    assert hosted.why_bank(conn, pmc.pmc_id, pmc.operating_bank_id) is None

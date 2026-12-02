@@ -32,6 +32,7 @@ only when the partner reports it paid. No money moves here, and the AI never sta
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -383,10 +384,13 @@ def start_due(
     sending: bool = False,
     public_url: str = "",
     now: datetime | None = None,
+    by_bank: Mapping[UUID, str | None] | None = None,
 ) -> Started:
     """Starts each autopay payment of the PMC due by the day (see the module's docstring), in the
     caller's transaction, after giving up those never sent. With no partner on this server, it
-    starts nothing and records nothing."""
+    starts nothing and records nothing. With `by_bank` (each operating trust bank account's
+    partner now), an autopay is charged only by its lease's bank account's partner: one whose
+    bank account has none now, or another kind, waits (docs/edge-cases.md P-034, P-169)."""
     done = Started()
     if partner is None:
         return done
@@ -418,10 +422,16 @@ def start_due(
         # up after this month's due date pays from next month.
         if due is None or due > day or due < autopay.saved_on:
             continue
-        if autopay.partner != partner:
+        if by_bank is not None:
+            bank = op.lease_bank(conn, pmc_id, autopay.lease_id, due)
+            if bank is None or by_bank.get(bank) != autopay.partner:
+                continue  # its bank account's payments take none through what it was saved at
+        elif autopay.partner != partner:
             continue  # saved at another partner than this server's: it can't be charged here
-        if partner in connect.PARTNERS and not connect_api.on_its_account(conn, pmc_id, autopay.id):
-            # Saved at another connected account than the company's now (ADR 0014): it can't be
+        if autopay.partner in connect.PARTNERS and not connect_api.on_its_account(
+            conn, pmc_id, autopay.id
+        ):
+            # Saved at another connected account than its bank account's now (ADR 0014): it can't be
             # charged here, so it stops, and the tenant is told to set it up again.
             if stop(conn, pmc_id, autopay.id, "account changed"):
                 done.stopped += 1
@@ -463,7 +473,7 @@ def start_due(
             done.skipped += 1
             continue
         payment = payment_id_for(autopay.id, due)
-        if partner in connect.PARTNERS:
+        if autopay.partner in connect.PARTNERS:
             # Through Connect: its own method, Occupella's fee, and who pays them (ADR 0014).
             terms = connect_api.autopay_terms(conn, pmc_id, autopay.id, autopay.lease_id, amount)
             method, fee, payer, platform_fee = (
@@ -492,12 +502,12 @@ def start_due(
                 fee,
                 payer,
                 method,
-                partner,
+                autopay.partner,
                 f"autopay_{payment.hex}",
                 platform_fee,
             ),
         )
-        if partner in connect.PARTNERS:
+        if autopay.partner in connect.PARTNERS:
             connect_api.started_on_account(conn, pmc_id, payment, of_autopay=autopay.id)
         conn.execute(
             "INSERT INTO trust_autopay_runs (pmc_id, autopay_id, due_on, payment_id)"
@@ -555,9 +565,11 @@ def submit_waiting(
     accepted = 0
     for pmc, payment, autopay_id, total, lease, name, customer, method, mandate in waiting:
         with conn.transaction():
-            # The company's partner now: its own keys, else the server's; one that changed
-            # since the payment started doesn't take it.
-            chosen = resolver.for_pmc(conn, pmc)
+            # The partner of the lease's trust bank account now: the Stripe account connected
+            # for it, its own keys, else the server's; one that changed since the payment
+            # started doesn't take it (P-034).
+            bank = op.lease_bank(conn, pmc, lease, rent.today(conn, pmc))
+            chosen = resolver.for_bank(conn, pmc, bank)
             if chosen is None or chosen.name != name:
                 continue
             conn.execute(LOCK, (autopay_id,))

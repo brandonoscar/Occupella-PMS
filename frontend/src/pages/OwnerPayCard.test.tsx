@@ -105,4 +105,33 @@ describe("OwnerPayCard through Stripe Connect", () => {
     expect(post?.[0]).toBe("/api/payments/connect/owner/checkout");
     expect(JSON.parse(String(post?.[1]?.body))).toEqual({ account_id: "a2", amount: "400.00", method: "card" });
   });
+
+  it("pays each account through its own trust account's Stripe account, or says it can't (P-034)", async () => {
+    const view: OwnerPayView = {
+      ...VIEW,
+      accounts: [
+        { ...VIEW.accounts[0]!, why_not: "no stripe account" },
+        { ...VIEW.accounts[1]!, why_not: null },
+      ],
+    };
+    const fetch = vi.fn(async (path: string, init?: RequestInit) => {
+      if (init?.method === "POST") return new Response(JSON.stringify({ id: "p5", url: "/pay/fake#p5" }), { status: 201 });
+      if (path === "/api/payments/connect/owner") {
+        return new Response(JSON.stringify({ connect: true, accounts: ["a2"], card_max: "10000.00" }));
+      }
+      return new Response(JSON.stringify(view));
+    });
+    vi.stubGlobal("fetch", fetch);
+    render(<OwnerPayCard />);
+    // Birch Flats (a2) goes through Connect: bank or card.
+    expect(await screen.findByLabelText("Pay by")).toBeTruthy();
+    expect(screen.queryByTestId("owner-pay-account-off")).toBeNull();
+    // Aspen Row's trust account has no Stripe account: no way to pay it online, and no card.
+    fireEvent.change(screen.getByLabelText("Property"), { target: { value: "a1" } });
+    expect(screen.getByTestId("owner-pay-account-off").textContent).toContain("can't take money online right now");
+    expect(screen.queryByLabelText("Pay by")).toBeNull();
+    fireEvent.change(screen.getByLabelText("Amount"), { target: { value: "50.00" } });
+    expect((screen.getByRole("button", { name: "Pay by bank" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(fetch.mock.calls.some(([, init]) => init?.method === "POST")).toBe(false);
+  });
 });

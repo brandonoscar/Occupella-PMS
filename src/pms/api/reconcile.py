@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Annotated, Any, Literal
@@ -74,6 +75,9 @@ class StatementOut(BaseModel):
     lines: int
     source: str
     imported_at: datetime
+    # Staff may remove it (the latest statement, none of its lines matched, its days in no
+    # approved period): imported by mistake, it goes and the right one comes in.
+    removable: bool = False
 
 
 class Approved(BaseModel):
@@ -140,11 +144,16 @@ def prepared(conn: psycopg.Connection[Any], bank: UUID) -> Prepared | None:
     )
 
 
+# A statement not removed (migration 20261116000410): everything that reads statements reads
+# these alone.
+KEPT = "NOT EXISTS (SELECT 1 FROM trust_bank_statement_removals AS x WHERE x.statement_id = s.id)"
+
+
 def next_start(conn: psycopg.Connection[Any], bank: UUID) -> date | None:
     (start,) = conn.execute(
-        "SELECT (coalesce(b.closed_through, b.opened_at, (SELECT min(s.first_day)::timestamp"
-        "   AT TIME ZONE 'UTC' FROM trust_bank_statements AS s WHERE s.bank_account_id = b.id))"
-        " AT TIME ZONE 'UTC')::date FROM trust_bank_accounts AS b WHERE b.id = %s",
+        "SELECT (coalesce(b.closed_through, b.opened_at, (SELECT min(s.first_day)::timestamp"  # noqa: S608
+        "   AT TIME ZONE 'UTC' FROM trust_bank_statements AS s WHERE s.bank_account_id = b.id"
+        f"   AND {KEPT})) AT TIME ZONE 'UTC')::date FROM trust_bank_accounts AS b WHERE b.id = %s",
         (bank,),
     ).fetchone() or (None,)
     return start
@@ -182,13 +191,20 @@ def books(session: Staff, conn: Conn) -> list[BankBooks]:
                         lines=n,
                         source=src,
                         imported_at=at,
+                        removable=n_ == 0 and not matched and (closed is None or f > closed),
                     )
-                    for i, f, la, o, c, n, src, at in conn.execute(
-                        "SELECT id, first_day, last_day, opening_balance, closing_balance,"
-                        " line_count, source, imported_at FROM trust_bank_statements"
-                        " WHERE bank_account_id = %s ORDER BY first_day DESC",
-                        (bank,),
-                    ).fetchall()
+                    for n_, (i, f, la, o, c, n, src, at, matched) in enumerate(
+                        conn.execute(
+                            "SELECT s.id, s.first_day, s.last_day, s.opening_balance,"  # noqa: S608
+                            " s.closing_balance, s.line_count, s.source, s.imported_at,"
+                            " EXISTS (SELECT 1 FROM trust_bank_statement_lines AS l"
+                            "  JOIN trust_bank_match_lines AS ml ON ml.line_id = l.id"
+                            "  WHERE l.statement_id = s.id AND " + LIVE.format("ml") + ")"
+                            " FROM trust_bank_statements AS s"
+                            f" WHERE s.bank_account_id = %s AND {KEPT} ORDER BY s.first_day DESC",
+                            (bank,),
+                        ).fetchall()
+                    )
                 ],
                 reconciliations=[
                     Approved(
@@ -242,19 +258,33 @@ class Imported(BaseModel):
     checks_matched: int = 0
 
 
-@router.post("/statements", status_code=201)
-def import_statement(session: Staff, conn: Conn, new: NewStatement) -> Imported:
-    """Imports one statement of a trust bank account, whole: it starts the day after the last
-    one ends, at its closing balance. A first statement's opening balance comes in as a line
-    of its own, so every dollar the bank holds can be matched."""
-    bank_of(conn, session.pmc_id, new.bank_account_id)
+@dataclass(frozen=True)
+class Planned:
+    """A statement file read and checked, as it would go in."""
+
+    first_day: date
+    last_day: date
+    opening: Decimal
+    lines: list[statements.Line]
+    # The latest statement kept of the account: the day it ends and the balance it closes at.
+    after: tuple[date, Decimal] | None
+
+    @property
+    def closing(self) -> Decimal:
+        return self.opening + sum((line.amount for line in self.lines), Decimal(0))
+
+
+def plan(conn: psycopg.Connection[Any], pmc_id: UUID, new: NewStatement) -> Planned:
+    """Reads a statement's file and works out what goes in: its days, opening balance and lines
+    (a first statement's opening balance a line of its own). Refuses one that can't."""
+    bank_of(conn, pmc_id, new.bank_account_id)
     try:
-        read = statements.read(new.content, new.format, written_by(conn, session.pmc_id))
+        read = statements.read(new.content, new.format, written_by(conn, pmc_id))
     except statements.StatementError as bad:
         raise HTTPException(422, str(bad)) from None
     last = conn.execute(
-        "SELECT last_day, closing_balance FROM trust_bank_statements WHERE bank_account_id = %s"
-        " ORDER BY last_day DESC LIMIT 1",
+        "SELECT s.last_day, s.closing_balance FROM trust_bank_statements AS s"  # noqa: S608
+        f" WHERE s.bank_account_id = %s AND {KEPT} ORDER BY s.last_day DESC LIMIT 1",
         (new.bank_account_id,),
     ).fetchone()
     days = [line.posted_on for line in read.lines]
@@ -287,6 +317,76 @@ def import_statement(session: Staff, conn: Conn, new: NewStatement) -> Imported:
     if last is None and opening != 0:
         lines.insert(0, statements.Line(first_day, opening, "Balance brought forward", None))
         opening = Decimal(0)
+    return Planned(
+        first_day=first_day,
+        last_day=last_day,
+        opening=opening,
+        lines=lines,
+        after=None if last is None else (last[0], last[1]),
+    )
+
+
+class Preview(BaseModel):
+    """What a statement's file would bring in, before it goes in: staff check it is the right
+    file (P-130)."""
+
+    first_day: date
+    last_day: date
+    lines: int
+    opening_balance: str
+    closing_balance: str
+    money_in: str
+    money_out: str
+    # The day the account's latest statement ends, which this one should follow; none before.
+    follows: date | None
+    # Whether it starts the day after that one, at its closing balance.
+    in_order: bool
+    # The same file came in already, as a statement not removed.
+    imported_already: bool
+
+
+@router.post("/statements/preview")
+def preview_statement(session: Staff, conn: Conn, new: NewStatement) -> Preview:
+    """Reads a statement's file as an import would, and says what it would bring in (its days,
+    lines and balances) without bringing anything in."""
+    planned = plan(conn, session.pmc_id, new)
+    amounts = [line.amount for line in planned.lines]
+    after = planned.after
+    return Preview(
+        first_day=planned.first_day,
+        last_day=planned.last_day,
+        lines=len(planned.lines),
+        opening_balance=cents(planned.opening),
+        closing_balance=cents(planned.closing),
+        money_in=cents(sum((a for a in amounts if a > 0), Decimal(0))),
+        money_out=cents(sum((a for a in amounts if a < 0), Decimal(0))),
+        follows=None if after is None else after[0],
+        in_order=(
+            planned.opening == 0
+            if after is None
+            else after[0] + timedelta(days=1) == planned.first_day and after[1] == planned.opening
+        ),
+        imported_already=conn.execute(
+            "SELECT 1 FROM trust_bank_statements AS s"  # noqa: S608
+            f" WHERE s.bank_account_id = %s AND s.file_sha256 = %s AND {KEPT}",
+            (new.bank_account_id, hashlib.sha256(new.content.encode()).hexdigest()),
+        ).fetchone()
+        is not None,
+    )
+
+
+@router.post("/statements", status_code=201)
+def import_statement(session: Staff, conn: Conn, new: NewStatement) -> Imported:
+    """Imports one statement of a trust bank account, whole: it starts the day after the last
+    one ends, at its closing balance. A first statement's opening balance comes in as a line
+    of its own, so every dollar the bank holds can be matched."""
+    planned = plan(conn, session.pmc_id, new)
+    first_day, last_day, opening, lines = (
+        planned.first_day,
+        planned.last_day,
+        planned.opening,
+        planned.lines,
+    )
     try:
         statement = one(
             conn,
@@ -352,6 +452,41 @@ def import_statement(session: Staff, conn: Conn, new: NewStatement) -> Imported:
         closing_balance=cents(opening + sum((line.amount for line in lines), Decimal(0))),
         checks_matched=checks,
     )
+
+
+class Removal(BaseModel):
+    reason: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500)]
+
+
+class Removed(BaseModel):
+    id: UUID
+    first_day: date
+    last_day: date
+
+
+@router.post("/statements/{statement_id}/remove", status_code=201)
+def remove_statement(session: Staff, conn: Conn, statement_id: UUID, why: Removal) -> Removed:
+    """Removes a statement imported by mistake, naming who and why: the latest of its trust bank
+    account, while none of its lines is matched and no approved reconciliation covers it. It is
+    left out of everything that reads statements from then on, and its file may come in again;
+    nothing is deleted."""
+    found = conn.execute(
+        "SELECT s.first_day, s.last_day FROM trust_bank_statements AS s"  # noqa: S608
+        f" WHERE s.pmc_id = %s AND s.id = %s AND {KEPT}",
+        (session.pmc_id, statement_id),
+    ).fetchone()
+    if found is None:
+        raise HTTPException(404, "no such statement")
+    try:
+        with conn.transaction():  # a savepoint: a refusal leaves the request's transaction usable
+            conn.execute(
+                "INSERT INTO trust_bank_statement_removals (pmc_id, statement_id, reason)"
+                " VALUES (%s, %s, %s)",
+                (session.pmc_id, statement_id, why.reason),
+            )
+    except psycopg.errors.CheckViolation as refused:  # not the latest, matched, approved
+        raise HTTPException(409, refusal(refused)) from None
+    return Removed(id=statement_id, first_day=found[0], last_day=found[1])
 
 
 # --- the worksheet ---------------------------------------------------------------------------
@@ -426,6 +561,7 @@ SELECT l.id, l.posted_on, l.amount, l.description, l.bank_reference
 FROM trust_bank_statement_lines AS l
 JOIN trust_bank_statements AS s ON s.id = l.statement_id
 WHERE s.bank_account_id = %(bank)s AND {where}
+  AND NOT EXISTS (SELECT 1 FROM trust_bank_statement_removals AS x WHERE x.statement_id = s.id)
 ORDER BY l.posted_on, s.first_day, l.line_no
 """
 
@@ -541,7 +677,8 @@ def worksheet(
     bank_of(conn, session.pmc_id, bank_account_id)
     if through is None:
         (through,) = conn.execute(
-            "SELECT max(last_day) FROM trust_bank_statements WHERE bank_account_id = %s",
+            "SELECT max(s.last_day) FROM trust_bank_statements AS s"  # noqa: S608
+            f" WHERE s.bank_account_id = %s AND {KEPT}",
             (bank_account_id,),
         ).fetchone() or (None,)
     rows: list[Row] = []
@@ -781,7 +918,9 @@ def bill_payments(conn: psycopg.Connection[Any], pmc: UUID, bank: UUID) -> list[
         BillPayment(bill_id=b, transfer_id=t, on=o, amount=cents(a), check_number=n)
         for b, t, o, a, n in conn.execute(
             "SELECT p.bill_id, p.transfer_id, (tr.event_at AT TIME ZONE 'UTC')::date, tr.amount,"  # noqa: S608
-            " CASE WHEN m.method = 'check' THEN ltrim(m.check_number, '0') END"
+            # The number its check carries today: a voided check's reissue clears the bank.
+            " CASE WHEN m.method = 'check'"
+            "  THEN ltrim(trust_payout_check_number(p.transfer_id), '0') END"
             " FROM trust_bill_payments AS p"
             " JOIN pgledger_transfers AS tr ON tr.id = p.transfer_id"
             " JOIN trust_ledger_accounts AS c ON c.ledger_account_id = tr.to_account_id"

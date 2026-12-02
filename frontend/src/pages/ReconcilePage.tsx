@@ -22,9 +22,10 @@ import { SidePanel } from "../components/SidePanel";
 import { CompanyFeesForm } from "./CompanyFeesForm";
 import { BreakdownTab, DepositsTab, RegisterTab } from "./BankAccountTabs";
 import { PayoutsTab } from "./PayoutFiles";
+import { StripeAccountCard } from "./StripeAccountCard";
 import { Tabs } from "../components/Tabs";
-import type { BankBooks, BillSuggestion, OpenItem, OpenLine, OpenTransfer, Worksheet } from "../reconcile";
-import { suggestionQuestion } from "../reconcile";
+import type { BankBooks, BillSuggestion, OpenItem, OpenLine, OpenTransfer, StatementPreview, StatementRow, Worksheet } from "../reconcile";
+import { previewQuestion, suggestionQuestion } from "../reconcile";
 import { useConfirm } from "../components/Confirm";
 import {
   approver,
@@ -43,6 +44,7 @@ import {
 import { GoLink } from "./NeedsAttention";
 import { navigate } from "../router";
 import { STAFF_NAV } from "./staffNav";
+import type { Recorder } from "./useRecord";
 import { useRecord } from "./useRecord";
 import { YearCloseCard } from "./YearCloseCard";
 import { Said } from "../components/Said";
@@ -203,7 +205,8 @@ const KIND: Record<BankBooks["kind"], string> = {
   security_deposit: "Security deposits",
 };
 
-type AccountTab = "transactions" | "deposits" | "reconciliations" | "breakdown" | "statements" | "payouts";
+type AccountTab =
+  | "transactions" | "deposits" | "reconciliations" | "breakdown" | "statements" | "payouts" | "online";
 const ACCOUNT_TABS: { value: AccountTab; label: string }[] = [
   { value: "transactions", label: "Transactions" },
   { value: "deposits", label: "Deposits" },
@@ -212,6 +215,15 @@ const ACCOUNT_TABS: { value: AccountTab; label: string }[] = [
   { value: "statements", label: "Statements" },
   { value: "payouts", label: "Payouts" },
 ];
+// An operating trust account's own Stripe account, which its tenants and owners pay online
+// through (docs/edge-cases.md P-034, P-169); a security deposit account takes no payment online.
+const ONLINE_TAB: { value: AccountTab; label: string } = { value: "online", label: "Payments online" };
+
+// The tab a link opens on: ?tab=online, or back from Stripe's onboarding (?connect=...).
+function askedTab(): AccountTab | null {
+  const query = new URLSearchParams(window.location.search);
+  return query.get("tab") === "online" || query.has("connect") ? "online" : null;
+}
 
 // A trust bank account's own page (ADR 0006): Transactions (its register), Reconciliations (its
 // month-end: match the statements' lines to the transfers in the books, and once the books lack
@@ -221,7 +233,7 @@ const ACCOUNT_TABS: { value: AccountTab; label: string }[] = [
 // no money.
 export function ReconcilePage({ me, id }: { me: Me; id: string }) {
   const [banks, setBanks] = useState<BankBooks[] | null>(null);
-  const [tab, setTab] = useState<AccountTab | null>(null);
+  const [tab, setTab] = useState<AccountTab | null>(askedTab);
   const [through, setThrough] = useState("");
   // The worksheet, with the trust bank account it was read for.
   const [read, setRead] = useState<{ bank: string; sheet: Worksheet } | null>(null);
@@ -268,7 +280,9 @@ export function ReconcilePage({ me, id }: { me: Me; id: string }) {
           </p>
           <Notice tone="error">{error}</Notice>
           <div>
-            <Tabs label="Trust bank account" tabs={ACCOUNT_TABS} value={shown} onChange={setTab} />
+            <Tabs label="Trust bank account"
+              tabs={bank.kind === "operating" ? [...ACCOUNT_TABS, ONLINE_TAB] : ACCOUNT_TABS}
+              value={shown} onChange={setTab} />
             {shown === "transactions" && <RegisterTab bankId={bank.id} />}
             {shown === "deposits" && <DepositsTab bankId={bank.id} />}
             {shown === "reconciliations" && (
@@ -283,6 +297,9 @@ export function ReconcilePage({ me, id }: { me: Me; id: string }) {
             )}
             {shown === "breakdown" && <BreakdownTab bankId={bank.id} />}
             {shown === "payouts" && <PayoutsTab bankId={bank.id} />}
+            {shown === "online" && bank.kind === "operating" && (
+              <StripeAccountCard bankId={bank.id} mayChange={me.roles?.includes("admin") ?? false} />
+            )}
             {shown === "statements" && <StatementsCard bank={bank} refresh={refresh} />}
           </div>
         </>
@@ -300,6 +317,9 @@ function StatementsCard({ bank, refresh }: BankProps) {
   const [lastDay, setLastDay] = useState("");
   const [opening, setOpening] = useState("");
   const [closing, setClosing] = useState("");
+  const [removing, setRemoving] = useState<StatementRow | null>(null);
+  const [looked, setLooked] = useState("");
+  const { ask, prompt } = useConfirm();
   return (
     <Card title="Bank statements">
       {bank.statements.length === 0 ? (
@@ -313,6 +333,7 @@ function StatementsCard({ bank, refresh }: BankProps) {
               <th className="text-right">Closing</th>
               <th className="text-right">Lines</th>
               <th className="text-left">File</th>
+              <th><span className="sr-only">Actions</span></th>
             </tr>
           </thead>
           <tbody>
@@ -323,6 +344,12 @@ function StatementsCard({ bank, refresh }: BankProps) {
                 <td className="text-right">{money(s.closing_balance)}</td>
                 <td className="text-right">{s.lines}</td>
                 <td className="text-ink-muted">{s.source.toUpperCase()}</td>
+                <td className="text-right">
+                  {s.removable && (
+                    <RowMenu label={`statement ${usDate(s.first_day)} to ${usDate(s.last_day)}`}
+                      actions={[{ label: "Remove", danger: true, onSelect: () => setRemoving(s) }]} />
+                  )}
+                </td>
               </tr>
             ))}
           </tbody>
@@ -347,13 +374,24 @@ function StatementsCard({ bank, refresh }: BankProps) {
             + (made.checks_matched > 0
               ? ` ${made.checks_matched} check${made.checks_matched === 1 ? "" : "s"} matched to bill payments by number and amount.`
               : "");
-          if (await record("/api/reconcile/statements", body, done)) {
-            setFile(null);
-            setFirstDay("");
-            setLastDay("");
-            setOpening("");
-            setClosing("");
+          // Asked first: the file's days, lines and balances as they would go in (P-130).
+          setLooked("");
+          let seen: StatementPreview;
+          try {
+            seen = await api.post<StatementPreview>("/api/reconcile/statements/preview", body);
+          } catch (failed) {
+            setLooked(failed instanceof ApiError ? failed.detail : String(failed));
+            return;
           }
+          ask(previewQuestion(seen), async () => {
+            if (await record("/api/reconcile/statements", body, done)) {
+              setFile(null);
+              setFirstDay("");
+              setLastDay("");
+              setOpening("");
+              setClosing("");
+            }
+          }, "Import");
         }}
       >
         <label htmlFor="statement-file" className="flex flex-col gap-1.5 text-sm text-ink-muted">
@@ -383,8 +421,47 @@ function StatementsCard({ bank, refresh }: BankProps) {
         own days and closing balance.
       </p>
       <Said>{said}</Said>
-      <Notice tone="error">{error}</Notice>
+      <Notice tone="error">{removing ? "" : looked || error}</Notice>
+      {removing && (
+        <SidePanel title="Remove statement" onClose={() => setRemoving(null)}>
+          <RemoveStatementForm statement={removing} record={async (path, body, made) => {
+            const done = await record(path, body, made);
+            if (done) setRemoving(null);
+            return done;
+          }} />
+          <Notice tone="error">{error}</Notice>
+        </SidePanel>
+      )}
+      {prompt}
     </Card>
+  );
+}
+
+// A statement imported by mistake (another account's file, the wrong month) is removed, naming why:
+// the latest one, while none of its lines is matched and no approved month covers it. It is left
+// out of month-end from then on and the right file is imported after; nothing is deleted.
+function RemoveStatementForm({ statement, record }: { statement: StatementRow; record: Recorder }) {
+  const [why, setWhy] = useState("");
+  const { ask, prompt } = useConfirm();
+  const period = `${usDate(statement.first_day)} to ${usDate(statement.last_day)}`;
+  return (
+    <Form className="flex flex-col gap-3" onSubmit={(event) => {
+      event.preventDefault();
+      ask(`Remove the statement of ${period}, ${statement.lines} line${statement.lines === 1 ? "" : "s"} closing at ${money(statement.closing_balance)}?`,
+        () => record(`/api/reconcile/statements/${statement.id}/remove`, { reason: why },
+          () => `Removed the statement of ${period}. Import the right file next.`), "Remove");
+    }}>
+      <p className="text-base text-ink">{period}: {statement.lines} line{statement.lines === 1 ? "" : "s"}, closing at {money(statement.closing_balance)}</p>
+      <Field label="Why" id="remove-statement-why" required maxLength={500} value={why}
+        placeholder="Another account's file" onChange={(event) => setWhy(event.target.value)} />
+      <div>
+        <Button type="submit" variant="danger"
+          says="Takes the statement out of month-end for good, so the right file can come in; nothing in the books changes.">
+          Remove statement
+        </Button>
+      </div>
+      {prompt}
+    </Form>
   );
 }
 

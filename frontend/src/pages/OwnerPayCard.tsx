@@ -29,7 +29,8 @@ export function OwnerPayCard() {
   const [method, setMethod] = useState<Method>("ach");
   const [error, setError] = useState("");
   const show = (failed: unknown) => setError(failed instanceof ApiError ? failed.detail : String(failed));
-  const viaConnect = connect?.connect === true;
+  // Each property account pays through the Stripe account of the trust account it sits in.
+  const viaConnect = connect?.connect === true && (connect.accounts ?? [account]).includes(account);
   const card = viaConnect && method === "card";
   const tooMuch = card && payable(amount) && Number(amount) > Number(connect.card_max);
 
@@ -88,6 +89,11 @@ export function OwnerPayCard() {
               <option key={a.account_id} value={a.account_id}>{a.property}</option>
             ))}
           </Select>
+          {chosen?.why_not && (
+            <p className="text-sm text-ink-muted" data-testid="owner-pay-account-off">
+              This property's account can't take money online right now. {view.how_to_pay ?? "Contact your property manager to send money."}
+            </p>
+          )}
           {chosen && (
             <p className="text-sm text-ink-muted" data-testid="owner-pay-holds">
               Holds {money(chosen.balance)}
@@ -106,7 +112,7 @@ export function OwnerPayCard() {
             <p className="text-sm text-ink-muted">A card payment is {money(connect.card_max)} at most: pay more by bank.</p>
           )}
           <div>
-            <Button type="submit" disabled={!account || !payable(amount) || tooMuch}
+            <Button type="submit" disabled={!account || !payable(amount) || tooMuch || Boolean(chosen?.why_not)}
               says={card
                 ? "Takes you to our payments partner's page to pay by card. Nothing is paid until you finish there."
                 : "Takes you to our payments partner's page to pay by bank. Nothing is paid until you finish there."}>

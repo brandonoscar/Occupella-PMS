@@ -39,7 +39,7 @@ function server(refuse: Record<string, string> = {}, bills: Bill[] = BILLS) {
     if (init?.method !== "POST") {
       const read = path.startsWith("/api/payables/bills") ? { items: bills, total: bills.length, page: 1, per_page: 200 }
         : path.startsWith("/api/payables/owners") ? OWNERS
-        : path.startsWith("/api/payouts/runs") ? []
+        : path.startsWith("/api/payouts/runs") || path.startsWith("/api/payouts/sent") ? []
         : { groups: [], properties: [] };
       return new Response(JSON.stringify(read), { status: 200 });
     }
@@ -190,7 +190,7 @@ describe("PayBillsPage", () => {
       const bills = group === "g1" ? [bill(1, "200.00", "ready to pay")] : group === "g2" ? [bill(4, "50.00", "ready to pay", "a2")] : [];
       const read = path.startsWith("/api/payables/bills") ? { items: bills, total: bills.length, page: 1, per_page: 200 }
         : path.startsWith("/api/payables/owners") ? (group === "g1" ? [OWNERS[0]] : group === "g2" ? [OWNERS[1]] : [])
-        : path.startsWith("/api/payouts/runs") ? []
+        : path.startsWith("/api/payouts/runs") || path.startsWith("/api/payouts/sent") ? []
         : groups;
       return new Response(JSON.stringify(read), { status: 200 });
     }));

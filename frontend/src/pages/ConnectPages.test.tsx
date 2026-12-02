@@ -29,16 +29,40 @@ const PAYMENT = {
 };
 
 describe("the fake Connect platform's pages", () => {
-  it("finishes onboarding", async () => {
+  const ACCOUNT = {
+    company: "Demo Co", charges_enabled: false, bank_account_id: "b1", bank_account: "LLC one trust",
+    bank_last4: "1111",
+  };
+
+  it("finishes onboarding, Stripe showing the platform nowhere it pays out, back to its bank account", async () => {
     vi.stubGlobal("location", { ...window.location, hash: "#fake_acct_a1b2c3" });
-    const fetch = server({ company: "Demo Co", charges_enabled: false }, { company: "Demo Co", charges_enabled: true });
+    const fetch = server(ACCOUNT, { ...ACCOUNT, charges_enabled: true });
     render(<ConnectOnboardingPage />);
     expect(await screen.findByRole("heading", { name: "Onboarding for Demo Co" })).toBeTruthy();
+    expect(screen.getByText("The trust account LLC one trust ends in 1111.")).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Back to LLC one trust" }).getAttribute("href"))
+      .toBe("/bank-accounts/b1?connect=back");
     fireEvent.click(screen.getByRole("button", { name: "Finish onboarding" }));
     await vi.waitFor(() => expect(screen.getByTestId("fake-onboarding").textContent).toContain("Finished"));
     const post = fetch.mock.calls.find(([, init]) => init?.method === "POST");
     expect(post?.[0]).toBe("/api/payments/connect/fake/accounts/fake_acct_a1b2c3");
     expect(JSON.parse(String(post?.[1]?.body))).toEqual({ outcome: "finished" });
+  });
+
+  it("says where Stripe pays out when its four digits are given", async () => {
+    vi.stubGlobal("location", { ...window.location, hash: "#fake_acct_a1b2c3" });
+    const fetch = server({ ...ACCOUNT, bank_last4: null });
+    render(<ConnectOnboardingPage />);
+    const payout = await screen.findByLabelText(/Pays out to the bank account ending in/);
+    fireEvent.change(payout, { target: { value: "99" } });
+    fireEvent.click(screen.getByRole("button", { name: "Leave the bank account for later" }));
+    await vi.waitFor(() => expect(fetch.mock.calls.some(([, init]) => init?.method === "POST")).toBe(true));
+    fireEvent.change(payout, { target: { value: "9999" } });
+    fireEvent.click(screen.getByRole("button", { name: "Finish onboarding" }));
+    await vi.waitFor(() => expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(2));
+    const [first, second] = fetch.mock.calls.filter(([, init]) => init?.method === "POST");
+    expect(JSON.parse(String(first?.[1]?.body))).toEqual({ outcome: "wanting" });
+    expect(JSON.parse(String(second?.[1]?.body))).toEqual({ outcome: "finished", payout_last4: "9999" });
   });
 
   it("takes a card payment, then a dispute and its outcome", async () => {

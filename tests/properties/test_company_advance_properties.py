@@ -10,6 +10,7 @@ every step:
     advances nothing;
   - every advance equals the shortfall of its payment at its bounce, and the account held exactly
     zero after that bounce;
+  - a draw never pays out what is owed back to the company (migration 20261116000200);
   - a repayment never exceeds what is owed (nor what the account holds): one asking more is
     refused and moves nothing;
   - no owner's account (nor any account but cash) is ever below zero, and every trust bank
@@ -131,11 +132,18 @@ class CompanyCoverMachine(RuleBasedStateMachine):
         amount = cents(self.balance * part / 100)
         if amount <= 0:
             return
-        with acting_as(self.conn, self.staff):
-            self.conn.execute(
-                "SELECT trust_draw_owner(%s, %s, %s, %s, now())",
-                (self.pmc.pmc_id, self.owner, self.key(), amount),
-            )
+        try:
+            with acting_as(self.conn, self.staff), self.conn.transaction():
+                self.conn.execute(
+                    "SELECT trust_draw_owner(%s, %s, %s, %s, now())",
+                    (self.pmc.pmc_id, self.owner, self.key(), amount),
+                )
+        except psycopg.errors.CheckViolation:
+            # A draw holds back what is owed to the company (migration 20261116000200).
+            event("draw refused: owed to the company")
+            assert amount > self.balance - self.owed
+            return
+        assert amount <= self.balance - self.owed
         self.balance -= amount
 
     @rule(part=PART)

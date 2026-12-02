@@ -776,6 +776,7 @@ test("staff import last month's statement, match it to the books and prepare it;
   await page.getByLabel("First day").fill(iso(first));
   await page.getByLabel("Last day").fill(iso(last));
   await page.getByRole("button", { name: "Import statement" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Import" }).click();
   await expect(page.getByText(`Imported 3 lines, ${us(iso(first))} to ${us(iso(last))}.`)).toBeVisible();
 
   await page.getByRole("tab", { name: "Reconciliations" }).click();
@@ -909,6 +910,7 @@ test("staff bring a roster in, open an account with its old balances and a check
   await page.getByLabel("Last day").fill(iso(cutover));
   await page.getByLabel("Opening balance", { exact: true }).fill("1050.00");
   await page.getByRole("button", { name: "Import statement" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "Import" }).click();
   await expect(page.getByText(`Imported 1 line, ${us(iso(cutover))} to ${us(iso(cutover))}.`)).toBeVisible();
   await page.getByRole("tab", { name: "Reconciliations" }).click();
   await expect(page.getByText(/balance brought forward should be \$1,050.00/)).toBeVisible();

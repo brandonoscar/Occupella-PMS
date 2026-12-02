@@ -10,7 +10,7 @@ import { Card } from "../components/Shell";
 import { SidePanel } from "../components/SidePanel";
 import type { PayoutMethod } from "../payables";
 import type { Payee } from "../payouts";
-import { bankLine, methodWord } from "../payouts";
+import { achReturnedLine, bankLine, methodWord } from "../payouts";
 import { useRecord } from "./useRecord";
 
 // How an owner or a vendor is paid (ADR 0010 phase 1b, src/pms/api/payouts.py): an owner by ACH
@@ -46,6 +46,9 @@ export function PayeeCard({ kind, id, name }: { kind: "owner" | "vendor"; id: st
             <dt className="text-ink-muted">Bank account</dt>
             <dd data-testid="payout-bank">{payee.bank ? bankLine(payee.bank) : "None on file"}</dd>
           </dl>
+          {kind === "owner" && payee.ach_returned && (
+            <Notice tone="error">{achReturnedLine(name, payee.ach_returned)}</Notice>
+          )}
           {kind === "owner" && payee.method === "EFT" && payee.bank === null && (
             <Notice tone="info">Paid by ACH with no bank account on file: an ACH file can't pay {name} yet.</Notice>
           )}

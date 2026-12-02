@@ -149,11 +149,42 @@ describe("BillPage", () => {
     render(<BillPage me={ME} id="b1" />);
     const rows = within(await screen.findByRole("table", { name: "Payments" })).getAllByRole("row").slice(1);
     expect(rows.map((r) => r.textContent)).toEqual([
-      "10/03/2026$100.00Check 1042Cleared 10/07/2026",
-      "10/04/2026$50.00ACHNot on a statement yet",
+      "10/03/2026$100.00Check 1042Cleared 10/07/2026Paid",
+      "10/04/2026$50.00ACHNot on a statement yetPaid",
     ]);
     // Money was taken for it: no void.
     expect(screen.queryByRole("button", { name: "Actions for Vendor 1 FIX-1" })).toBeNull();
+  });
+
+  it("records a payment the bank returned from its row, and shows one that came back", async () => {
+    const fetch = server({
+      ...PAGE,
+      bill: { ...BILL, status: "partly paid", paid: "50.00", left: "250.00", held: "250.00", held_since: "2026-10-03" },
+      payments: [
+        {
+          part: 1, on: "2026-10-03", amount: "100.00", method: "check", check_number: "1043", transfer_id: "t1",
+          cleared_on: null, voided_checks: [],
+          came_back: { cause: "check void", on: "2026-10-05", reason: "Never cashed", recorded_by: "Staff 1" },
+        },
+        { part: 2, on: "2026-10-04", amount: "50.00", method: "EFT", check_number: null, transfer_id: "t2", cleared_on: null },
+      ],
+    });
+    render(<BillPage me={ME} id="b1" />);
+    const table = await screen.findByRole("table", { name: "Payments" });
+    const rows = within(table).getAllByRole("row").slice(1);
+    expect(rows.map((r) => r.textContent)).toEqual([
+      "10/03/2026$100.00Check 1043Check void 10/05/2026: Never cashedNot on a statement yetCheck void",
+      "10/04/2026$50.00ACHNot on a statement yetPaid",
+    ]);
+    expect(within(rows[0]!).queryByRole("button")).toBeNull();
+    fireEvent.click(within(rows[1]!).getByRole("button", { name: "Actions for payment of $50.00 on 10/04/2026" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Returned by the bank" }));
+    const panel = screen.getByRole("dialog", { name: "Returned by the bank" });
+    expect(panel.textContent).toContain("Vendor 1, Bill FIX-1: $50.00 by ACH on 10/04/2026");
+    fireEvent.click(within(panel).getByRole("button", { name: "Record the $50.00 return" }));
+    fireEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Put it back" }));
+    await vi.waitFor(() => expect(posted(fetch)).toHaveLength(1));
+    expect(posted(fetch)[0]?.[0]).toBe("/api/payouts/bill-payments/t2/returned");
   });
 
   it("shows the bill, its split lines, the email that was not sent and its history", async () => {

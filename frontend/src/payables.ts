@@ -1,6 +1,7 @@
 // Staff's bills and owners' money as the API sends them (src/pms/api/payables.py), and how
 // they read.
 import { day, lastMonth, money, sumMoney, usDate } from "./money";
+import type { AchReturned, CameBack, VoidedCheck } from "./payouts";
 
 // A bill's status (ADR 0010): entered (dated after today: nothing held yet), waiting for its owner,
 // ready to pay (held from the owner's balance), short (the balance can't cover it), partly paid,
@@ -86,6 +87,9 @@ export type BillPayment = {
   check_number: string | null;
   transfer_id: string;
   cleared_on: string | null;
+  // Its money came back into trust, and the checks of it voided (migration 20261116000400).
+  came_back?: CameBack | null;
+  voided_checks?: VoidedCheck[];
 };
 // Whom the email asking the owner for what their balance is short of goes to: null when they
 // have no email on file.
@@ -228,6 +232,8 @@ export type OwnerMoney = {
   property_id: string;
   property: string;
   bank_account: string;
+  // The trust bank account it is held in.
+  bank_account_id?: string;
   balance: string;
   reserve: string;
   unpaid_bills: string;
@@ -240,6 +246,9 @@ export type OwnerMoney = {
   // What the account owes the company back: its cover of a shortfall when a payment bounced
   // (docs/edge-cases.md M-060), less what was repaid.
   owed_to_company?: string;
+  // The owner's last ACH draw the bank returned, until their bank account or way of being paid is
+  // recorded again: Pay owners asks staff to check it before paying by ACH.
+  ach_returned?: AchReturned | null;
 };
 export type Fee = {
   account: string;
@@ -332,12 +341,13 @@ export function ownerFeeSummary(kind: OwnerFeeKind, amount: string, property: st
 
 // What an owner owes the company back, account by account (docs/edge-cases.md M-060): the
 // company's cover of a shortfall when a payment bounced, less what was repaid. Only those owing.
+// A draw holds it back as it holds unpaid bills (migration 20261116000200), so Available is less.
 export function owedToCompany(accounts: OwnerMoney[]): OwnerMoney[] {
   return accounts.filter((a) => Number(a.owed_to_company ?? "0") > 0);
 }
 
 export function owedLine(account: OwnerMoney): string {
-  return `${account.property} owes the company ${money(account.owed_to_company ?? "0")}: it covered the account when a payment bounced and the account was short.`;
+  return `${account.property} owes the company ${money(account.owed_to_company ?? "0")}: it covered the account when a payment bounced and the account was short. Draws keep it back until it is repaid.`;
 }
 
 // An owner's income statement from the first of the year through today (UTC), as a PDF: every

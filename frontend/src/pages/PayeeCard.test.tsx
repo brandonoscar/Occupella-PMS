@@ -53,6 +53,14 @@ describe("PayeeCard", () => {
     expect(posts(fetch)).toEqual([["/api/payouts/owners/o1/method", { method: "EFT" }]]);
   });
 
+  it("says the bank returned an owner's last ACH draw until their account is checked", async () => {
+    server({ method: "EFT", bank: BANK, ach_returned: { on: "2026-11-14", reason: "Account closed" } });
+    render(<PayeeCard kind="owner" id="o1" name="Owner 1" />);
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "The bank returned Owner 1's last ACH draw on 11/14/2026 (Account closed): check their bank account before paying them by ACH again.",
+    );
+  });
+
   it("adds a bank account and shows only its last four", async () => {
     const fetch = server({ method: "EFT", bank: null });
     render(<PayeeCard kind="owner" id="o1" name="Owner 1" />);

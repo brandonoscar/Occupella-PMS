@@ -72,17 +72,17 @@ def pr_job() -> str:
     return match.group(1)
 
 
-def test_the_pr_job_runs_the_property_tests_in_two_halves_dealt_by_time():
-    """Both halves run at once, so the job takes about its longer half: each half's PR seconds,
-    plus setup, well inside the job's minutes."""
+def test_the_pr_job_runs_the_property_tests_in_three_shards_dealt_by_time():
+    """The three shards run at once, so the job takes about its longest shard: each shard's PR
+    seconds, plus setup, well inside the job's minutes."""
     job, seconds = pr_job(), TIMES["seconds"]
-    assert 'PMS_TEST_SHARD="$half/2"' in job and "for half in 1 2; do" in job
+    assert 'PMS_TEST_SHARD="$shard/3"' in job and "for shard in 1 2 3; do" in job
     assert "PMS_TEST_SHARD_TIMES: ci/property-times.toml" in job
     limit = re.search(r"^    timeout-minutes: ([0-9]+)$", job, re.M)
     assert limit
-    halves = [sum(seconds[name] for name in part_of(seconds, f"{k}/2")) for k in (1, 2)]
-    assert sum(halves) == pytest.approx(sum(seconds.values()))
-    assert max(halves) <= int(limit.group(1)) * 60 * 0.75
+    shards = [sum(seconds[name] for name in part_of(seconds, f"{k}/3")) for k in (1, 2, 3)]
+    assert sum(shards) == pytest.approx(sum(seconds.values()))
+    assert max(shards) <= int(limit.group(1)) * 60 * 0.75
 
 
 def test_the_coverage_shards_deal_the_property_tests_by_their_times():

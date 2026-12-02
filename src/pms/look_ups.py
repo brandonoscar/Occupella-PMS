@@ -16,6 +16,10 @@ A payment the company's keys don't open (keys taken away, a server without PMS_D
 asked of each set of keys the company ever entered that opens here, then of the server's partner;
 one none of them holds stays on Banking's list. Returns after a payment was reported paid aren't
 looked for here (docs/edge-cases.md).
+
+A refund staff asked for that the partner has said nothing of since (migration 20261116000100) is
+asked about too, over the same window: what the partner says goes in as its report would have
+(refunds.record), so a refund that succeeded is booked once.
 """
 
 from __future__ import annotations
@@ -30,7 +34,7 @@ from uuid import UUID
 import psycopg
 
 from pms import payments
-from pms.api import online_payments, outbox, owner_payments
+from pms.api import online_payments, outbox, owner_payments, refunds
 
 log = logging.getLogger(__name__)
 
@@ -66,6 +70,17 @@ ORDER BY 6, 2
 """
 
 
+# Each refund asked of a partner with no word of how it went, asked in the window.
+REFUNDS_WAITING = """
+SELECT r.id, coalesce(r.online_payment_id, r.owner_payment_id), r.partner_refund
+FROM trust_refunds AS r
+WHERE r.created_at < %(before)s AND r.created_at >= %(since)s
+  AND (%(pmcs)s::uuid[] IS NULL OR r.pmc_id = ANY (%(pmcs)s::uuid[]))
+  AND NOT EXISTS (SELECT 1 FROM trust_refund_outcomes AS o WHERE o.refund_id = r.id)
+ORDER BY r.created_at, r.id
+"""
+
+
 @dataclass
 class Looked:
     asked: int = 0  # payments the partner was asked about
@@ -94,6 +109,49 @@ def ask(
             # Another account's payment (404), or the partner down: the next set of keys.
             log.warning("asking the payments partner about payment %s: %s", payment_id, failed)
     return None
+
+
+def ask_refund(
+    partners: list[payments.Refunds], payment_id: UUID, ref: str, now: datetime
+) -> tuple[payments.Refunds, payments.Refund | None] | None:
+    """The first partner holding the refund and what it says of it; None when none answered."""
+    for partner in partners:
+        try:
+            return partner, partner.refund_status(payment_id, ref, now)
+        except payments.PartnerFailed as failed:
+            log.warning("asking the payments partner about refund %s: %s", ref, failed)
+    return None
+
+
+def look_up_refunds(
+    conn: psycopg.Connection[Any],
+    resolver: payments.Resolver,
+    params: dict[str, Any],
+    now: datetime,
+    done: Looked,
+) -> None:
+    """Asks the partner about each refund it said nothing of since it was asked, and records
+    what it says, each in a transaction of its own."""
+    with conn.transaction():
+        waiting = conn.execute(REFUNDS_WAITING, params).fetchall()
+    for refund_id, payment_id, ref in waiting:
+        with conn.transaction():
+            payment = refunds.payment_of(conn, payment_id)
+            assert payment is not None
+            partners = refunds.partners_for(resolver, conn, payment)
+        done.asked += 1
+        answer = ask_refund(partners, payment_id, ref, now)
+        if answer is None:
+            done.unanswered += 1
+            continue
+        asked, said = answer
+        if said is None or said.status == "pending":
+            continue  # still on its way, or a partner that refunds at once: asked again tomorrow
+        try:
+            with conn.transaction():
+                done.recorded += refunds.record(conn, said, asked.name)
+        except Exception:
+            log.exception("recording what the partner said of refund %s failed", refund_id)
 
 
 def look_up_waiting(
@@ -144,6 +202,7 @@ def look_up_waiting(
                     done.recorded += apply(conn, event, asked.name)
             except Exception:
                 log.exception("recording what the partner said of payment %s failed", payment_id)
+        look_up_refunds(conn, resolver, params, now, done)
     finally:
         outbox.PUBLIC_URL.reset(url_was)
         outbox.SENDING.reset(sending_was)

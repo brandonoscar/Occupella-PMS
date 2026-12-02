@@ -3,7 +3,7 @@ name: ledger-invariants
 # Property-based tests (Hypothesis): random sequences of postings against the ledger, with the
 # money invariants checked after every step. PRs: ci/thresholds.toml pr_examples per property.
 # Nightly: nightly_examples per property, each twice with a seed of its own; the tests rotate,
-# a part of them each night (ci/property-times.toml), shared out over 4 shards (8 jobs). Any
+# a part of them each night (ci/property-times.toml), shared out over 5 shards (10 jobs). Any
 # failing case is uploaded as an artifact (synthetic data only). Nightly also runs the timing
 # tests 50 times (two jobs of 25), the API fuzz deeper, the many-staff soak (tools/contention.py), five years of
 # a company's nights (tools/fast_forward.py) and the speed test (tools/speed.py).
@@ -37,9 +37,11 @@ jobs:
     name: properties
     if: github.event_name == 'pull_request' || github.event_name == 'push'
     runs-on: ubuntu-24.04
-    # The tests run in two halves side by side, dealt by their measured times: in one run they
+    # The tests run in three shards side by side, dealt by their measured times: in one run they
     # had grown from 19m26s (PR #121) to 28 to 31 minutes and hit this cap on PR #168. A cap to
-    # stop a hung run, not a budget.
+    # stop a hung run, not a budget. Three since the refunds' property (migration
+    # 20261116000100) took each of two halves past three quarters of it
+    # (tests/tools/test_property_times.py).
     timeout-minutes: 35
     services:
       postgres:
@@ -71,24 +73,24 @@ jobs:
           chmod +x "$RUNNER_TEMP/bin/dbmate"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - run: pip install -r requirements-dev.txt
-      - name: Property tests (pr profile), two halves side by side
+      - name: Property tests (pr profile), three shards side by side
         env:
           HYPOTHESIS_PROFILE: pr
           PMS_TEST_SHARD_TIMES: ci/property-times.toml
         run: |
           mkdir -p failing-case
-          # Each half is dealt by the tests' times (ci/property-times.toml), as coverage's shards
+          # Each shard is dealt by the tests' times (ci/property-times.toml), as coverage's shards
           # are, and runs on a database of its own, at once on the runner's four cores.
           pids=()
-          for half in 1 2; do
-            PMS_TEST_SHARD="$half/2" pytest tests/properties -v -p no:cacheprovider \
-              --hypothesis-show-statistics --junitxml="failing-case/junit-$half.xml" \
-              > "failing-case/pytest-$half.log" 2>&1 &
+          for shard in 1 2 3; do
+            PMS_TEST_SHARD="$shard/3" pytest tests/properties -v -p no:cacheprovider \
+              --hypothesis-show-statistics --junitxml="failing-case/junit-$shard.xml" \
+              > "failing-case/pytest-$shard.log" 2>&1 &
             pids+=("$!")
           done
           status=0
           for pid in "${pids[@]}"; do wait "$pid" || status=1; done
-          cat failing-case/pytest-1.log failing-case/pytest-2.log
+          cat failing-case/pytest-1.log failing-case/pytest-2.log failing-case/pytest-3.log
           exit "$status"
       - name: Upload the failing case
         if: failure()
@@ -102,14 +104,14 @@ jobs:
           retention-days: 14
 
   nightly:
-    name: properties (nightly, shard ${{ matrix.shard }}/4, seed ${{ matrix.seed }})
+    name: properties (nightly, shard ${{ matrix.shard }}/5, seed ${{ matrix.seed }})
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     # 3,000 examples cost far more than 15 times 200: Hypothesis starts small and grows its
     # examples, so 200 are mostly small ones. The audit property alone ran past 100 minutes
     # (2026-10-23, measured locally), and every nightly job from 10/11 to 10/23 was cancelled
     # at the old 90-minute limit with nothing checked. So the tests rotate: night n (days since
-    # 1970) runs part n mod rotations + 1, each part dealt into 4 shards by measured time
+    # 1970) runs part n mod rotations + 1, each part dealt into 5 shards by measured time
     # (ci/property-times.toml, which tests/tools/test_property_times.py checks fits), and every
     # property gets its full nightly run once a rotation. The step stops at job_minutes; this
     # limit only catches a hang in setup.
@@ -117,7 +119,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5]
         seed: [1, 2]
     services:
       postgres:
@@ -152,9 +154,9 @@ jobs:
       - name: Property tests (nightly profile, tonight's part, this job's shard and seed)
         env:
           HYPOTHESIS_PROFILE: nightly
-          # Tonight's part of the tests dealt into 4 shards by their measured seconds, longest
+          # Tonight's part of the tests dealt into 5 shards by their measured seconds, longest
           # first (tools/run_rules.py part_of).
-          PMS_TEST_SHARD: ${{ matrix.shard }}/4
+          PMS_TEST_SHARD: ${{ matrix.shard }}/5
           PMS_TEST_SHARD_TIMES: ci/property-times.toml
           ROTATION: ${{ inputs.rotation }}
           # A different seed per job and per night: the run id, the shard and the matrix seed.

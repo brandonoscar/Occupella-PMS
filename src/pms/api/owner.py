@@ -321,10 +321,9 @@ SELECT b.id, v.display_name, b.reference, p.display_name, b.bill_date, b.due_on,
        CASE WHEN dc.void THEN dc.declined_on ELSE coalesce(ap.approved_on, dc.declined_on) END,
        CASE WHEN dc.void THEN dc.declined_by ELSE coalesce(ap.approved_by, dc.declined_by) END,
        dc.reason, mk.amount, mk.percent, h.short, h.needed, acct.balance,
-       -- Paid in full: what the vendor was paid of it, part by part, comes to the bill.
-       coalesce((SELECT sum(x.amount) FROM trust_bill_payments AS s
-                 JOIN pgledger_transfers AS x ON x.id = s.transfer_id
-                 WHERE s.bill_id = b.id AND s.step = 'paid'), 0) >= b.amount
+       -- Paid in full: what the vendor was paid of it, part by part, comes to the bill (less a
+       -- payment that came back, migration 20261116000400).
+       trust_bill_paid(b.id) >= b.amount
 FROM trust_bills AS b
 JOIN pgledger_accounts AS acct ON acct.id = b.ledger_account_id
 JOIN trust_ledger_accounts AS t ON t.ledger_account_id = b.ledger_account_id

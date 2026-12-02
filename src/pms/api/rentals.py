@@ -19,7 +19,7 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, StringConstraints
 
 from pms import exports
-from pms.api import addresses, leaving, rent, scope, setup, unit_details
+from pms.api import addresses, commercial, leaving, rent, scope, setup, unit_details
 from pms.api.deps import Conn, Staff, download, refusal
 from pms.api.setup import Name
 
@@ -202,6 +202,10 @@ class Property(BaseModel):
     nsf_fee: setup.NsfFee | None
     lease_break_fee: setup.LeaseBreakFee | None
     deposit_interest: setup.DepositInterestTerms | None
+    # Its use today, residential or commercial, and its uses from each day, the latest first
+    # (migration 20261116000300, D-129): a commercial lease's deposit is due back by its own terms.
+    use: commercial.Use = "residential"
+    uses: list[commercial.PropertyUse] = []
 
 
 # A lease's (on l) tenants: their names, and their ids in the same order.
@@ -417,6 +421,8 @@ def property_page(request: Request, session: Staff, conn: Conn, property_id: UUI
         else setup.DepositInterestTerms(
             starts_on=interest_starts, annual_percent=exports.text(interest.normalize())
         ),
+        use=commercial.use_on(conn, property_id, day),
+        uses=commercial.uses_of(conn, session.pmc_id, property_id),
     )
 
 
@@ -554,12 +560,15 @@ class RentRollRow(BaseModel):
 OWING = """
 SELECT c.lease_id,
        sum(CASE WHEN c.kind = 'credit' THEN -c.amount ELSE c.amount END)
-       - coalesce(sum(m.paid), 0) + coalesce(sum(m.reversed), 0) AS owed
+       - coalesce(sum(m.paid), 0) + coalesce(sum(m.reversed), 0) + coalesce(sum(m.given), 0)
+           AS owed
 FROM trust_charges AS c
 LEFT JOIN LATERAL (
     SELECT (SELECT sum(p.amount) FROM trust_charge_payments AS p WHERE p.charge_id = c.id) AS paid,
            (SELECT sum(r.amount) FROM trust_payment_reversals AS r WHERE r.charge_id = c.id)
-               AS reversed
+               AS reversed,
+           (SELECT sum(g.amount) FROM trust_company_fee_givebacks AS g WHERE g.charge_id = c.id)
+               AS given
 ) AS m ON true
 WHERE c.pmc_id = %(pmc)s AND %(show)s = 'owing'
 GROUP BY c.lease_id
@@ -683,18 +692,20 @@ def rent_roll(
     )
 
 
-# Whether a tenant (on t) can sign in to the portal: no login, invited (no password set yet),
-# active, or disabled; and their login's id. A record at another property linked to their first
-# (migration 0105) signs in through the first's login. A login a host app signs in (pms.external)
-# has no password, and is active.
+# Whether a tenant (on t) can sign in to the portal: no login, invited (no password set yet, or
+# none since it was brought back), active, or disabled; and their login's id. A record at another
+# property linked to their first (migration 0105) signs in through the first's login. A login a
+# host app signs in (pms.external) has no password, and is active. A tenant with several logins (a
+# company, migration 20261116000500) reads as its best: an active one, else one invited, else one
+# disabled, the oldest first; its page lists every one (directory.TENANT_LOGINS).
 PORTAL = """
-LEFT JOIN trust_logins AS g
-  ON g.pmc_id = t.pmc_id AND g.tenant_id IN (SELECT trust_tenant_records(t.pmc_id, t.id))
 LEFT JOIN LATERAL (
-    SELECT g.id AS login_id
-    WHERE EXISTS (SELECT 1 FROM trust_login_secrets AS x WHERE x.login_id = g.id)
-       OR EXISTS (SELECT 1 FROM trust_external_identities AS e WHERE e.login_id = g.id)
-) AS s ON true
+    SELECT x.id, x.email, x.disabled_at FROM trust_logins AS x
+    WHERE x.pmc_id = t.pmc_id AND x.tenant_id IN (SELECT trust_tenant_records(t.pmc_id, t.id))
+    ORDER BY x.disabled_at IS NOT NULL, NOT trust_login_in_use(x.id), x.created_at, x.id
+    LIMIT 1
+) AS g ON true
+LEFT JOIN LATERAL (SELECT g.id AS login_id WHERE trust_login_in_use(g.id)) AS s ON true
 """
 PORTAL_STATUS = """
 CASE WHEN g.id IS NULL THEN 'no login' WHEN g.disabled_at IS NOT NULL THEN 'disabled'
@@ -726,6 +737,9 @@ class Lease(rent.RentLease):
     holds: list[rent.Hold]
     # The latest notice to move out a tenant on it gave from the portal, if any.
     move_out_notice: leaving.MoveOutNotice | None = None
+    # What its deposit's deadline counts by (D-129): its property's use, a commercial lease's own
+    # return days, the day staff recorded its tenants left.
+    deposit_terms: commercial.DepositTerms | None = None
 
 
 LEASE_PEOPLE = f"""
@@ -772,6 +786,7 @@ def lease_page(session: Staff, conn: Conn, lease_id: UUID) -> Lease:
         people=people,
         holds=holds,
         move_out_notice=leaving.notice_of(conn, session.pmc_id, lease_id),
+        deposit_terms=commercial.terms_of(conn, session.pmc_id, lease_id),
     )
 
 
@@ -784,6 +799,8 @@ LedgerKind = Literal[
     "credit",
     "payment",
     "bounced payment",
+    "refund",
+    "fee given back",
     "memo",
 ]
 # The tenant ledger's memo lines, which change no balance: a deposit the owner holds, outside
@@ -794,7 +811,9 @@ MEMO_ITEMS = ("owner-held deposit", "owner-held deposit settled")
 class LedgerLine(BaseModel):
     on: date
     # A charge's kind (rent, a recurring charge, a late fee, an NSF fee, another fee, a credit),
-    # or a payment, or a bounced payment, or a memo that changes no balance.
+    # or a payment, or a bounced payment, or a lease end's credit of a fee the company keeps
+    # that it gave back as prepaid rent (migration 20261116000220), or a memo that changes no
+    # balance.
     kind: LedgerKind
     memo: str | None
     charged: str | None
@@ -879,6 +898,8 @@ LEDGER_WORDS = {
     "credit": "Credit",
     "payment": "Payment",
     "bounced payment": "Bounced payment",
+    "refund": "Refund",
+    "fee given back": "Fee given back as prepaid rent",
     "memo": "Memo",
 }
 
@@ -923,10 +944,13 @@ def lease_ledger(
         if item == "payment":
             transfer_id, reference, bounced = next(payments)
             kind = item
-        elif item == "bounced payment":
+        elif item in ("bounced payment", "refund"):
+            # A bounce or a refund (migration 20261116000100): what it gave back of a payment.
             transfer_id, kind = next(bounces), item
         elif item in MEMO_ITEMS:
             kind = "memo"
+        elif item == "fee given back":
+            kind = item
         else:
             charge_id, kind = next(charges)
         if start is not None and on < start:

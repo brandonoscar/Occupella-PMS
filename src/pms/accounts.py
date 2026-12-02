@@ -23,6 +23,13 @@ SESSION_HOURS, or until it is left alone for IDLE_MINUTES (trust_session_activit
 most every TOUCH_MINUTES while it is used), and signing out, a new password or disabling the login
 ends it.
 
+An admin may bring a disabled login back (enable_login, migration 20261116000500, U-010): its
+sessions stay ended, an invite made before it never opens and its old password signs in no more,
+so the person signs in again once they accept a new invite. A login that signs in today, by a
+password or a host app's link (in_use, trust_login_in_use), could be taken over by whoever holds an
+invite to it, so the API only emails such an invite (U-014, U-015). A tenant record (a company: its
+accounts payable, its facilities people) may have several logins, each its own email (`another`).
+
 Everything runs on a connection acting as trust_app, inside the caller's transaction.
 """
 
@@ -150,6 +157,19 @@ class Invite:
     login_id: UUID
     token: str
     expires_at: datetime
+    # Whether the login signed in already (a password or a host's link) when it was made: such an
+    # invite is never shown, only emailed (U-014).
+    in_use: bool = False
+
+
+@dataclass(frozen=True)
+class Replaced:
+    """Whose sign-in an invite replaces, to tell them their password was changed."""
+
+    pmc_id: UUID
+    kind: str
+    person_id: UUID
+    email: str
 
 
 @dataclass(frozen=True)
@@ -205,6 +225,24 @@ def _one(conn: psycopg.Connection[Any], query: str, params: tuple[Any, ...]) -> 
 # --- invites ------------------------------------------------------------------------------
 
 
+def in_use(conn: psycopg.Connection[Any], login_id: UUID) -> bool:
+    """Whether the login signs in today: a password set since it was last brought back, or a host
+    app's link (trust_login_in_use)."""
+    return bool(_one(conn, "SELECT trust_login_in_use(%s)", (login_id,))[0])
+
+
+def login_to(
+    conn: psycopg.Connection[Any], pmc_id: UUID, kind: str, person_id: UUID, email: str
+) -> UUID | None:
+    """The person's login an invite to this email would use, if they have it."""
+    found = _one(
+        conn,
+        KINDS[kind]["login"] + " AND email = %s",
+        (pmc_id, person_id, normalize_email(email)),
+    )
+    return None if found is None else found[0]
+
+
 def create_invite(
     conn: psycopg.Connection[Any],
     pmc_id: UUID,
@@ -213,18 +251,30 @@ def create_invite(
     email: str,
     created_by: UUID | None,
     asked_for: bool = False,
+    another: bool = False,
+    approval_id: UUID | None = None,
 ) -> Invite:
     """An invite for a person of the PMC, making their login if they have none yet. One the
-    person asked for themselves (a reset: request_reset) keeps their two-step sign-in."""
+    person asked for themselves (a reset: request_reset) keeps their two-step sign-in. A tenant
+    may sign in with several logins, each its own email: `another` adds one beside those they have
+    (an invite to an email one of them signs in with is that login's). A staff login that signs in
+    already takes another admin's approval (`approval_id`; the database checks it)."""
     if kind not in KINDS:
         raise Refused(f"a login is for {', '.join(KINDS)}, not {kind!r}")
     email = normalize_email(email)
     if not EMAIL.fullmatch(email):
         raise Refused(f"{email!r} isn't an email address")
+    if another and kind != "tenant":
+        raise Refused("only a tenant signs in with more than one login")
     queries = KINDS[kind]
     if _one(conn, queries["person"], (pmc_id, person_id)) is None:
         raise NotFound(f"no {kind} {person_id} in this PMC")
-    login = _one(conn, queries["login"], (pmc_id, person_id))
+    logins = conn.execute(
+        queries["login"] + " ORDER BY created_at, id", (pmc_id, person_id)
+    ).fetchall()
+    login = next((found for found in logins if found[1] == email), None)
+    if login is None and logins and not another:
+        raise Conflict(f"this {kind} signs in as {logins[0][1]}")
     if login is None:
         clash = _one(
             conn, "SELECT 1 FROM trust_logins WHERE pmc_id = %s AND email = %s", (pmc_id, email)
@@ -237,19 +287,19 @@ def create_invite(
         except psycopg.errors.CheckViolation as refused:
             # A tenant's record at another property signs in as their first (migration 0105).
             raise Conflict(str(refused).splitlines()[0].removeprefix("trust: ")) from None
-    elif login[1] != email:
-        raise Conflict(f"this {kind} signs in as {login[1]}")
     else:
         login_id = login[0]
+    signs_in = in_use(conn, login_id)
     token = secrets.token_urlsafe(32)
     expires_at = _one(
         conn,
         "INSERT INTO trust_invites"
-        " (pmc_id, login_id, token_hash, created_by, asked_for, expires_at)"
-        " VALUES (%s, %s, %s, %s, %s, now() + make_interval(days => %s)) RETURNING expires_at",
-        (pmc_id, login_id, digest(token), created_by, asked_for, INVITE_DAYS),
+        " (pmc_id, login_id, token_hash, created_by, asked_for, expires_at, approval_id)"
+        " VALUES (%s, %s, %s, %s, %s, now() + make_interval(days => %s), %s)"
+        " RETURNING expires_at",
+        (pmc_id, login_id, digest(token), created_by, asked_for, INVITE_DAYS, approval_id),
     )[0]
-    return Invite(login_id, token, expires_at)
+    return Invite(login_id, token, expires_at, signs_in)
 
 
 def request_reset(conn: psycopg.Connection[Any], pmc_id: UUID, email: str) -> Reset | None:
@@ -284,8 +334,9 @@ def request_reset(conn: psycopg.Connection[Any], pmc_id: UUID, email: str) -> Re
 
 
 def _open_invite(conn: psycopg.Connection[Any], token: str, lock: bool) -> Any:
-    """The invite's row if it can still be used: not accepted, not expired, login enabled, and
-    the login's newest (a newer invite or password reset retires it: docs/edge-cases.md U-013)."""
+    """The invite's row if it can still be used: not accepted, not expired, login enabled, made
+    since it was last brought back, and the login's newest (a newer invite or password reset
+    retires it: docs/edge-cases.md U-013)."""
     row = _one(
         conn,
         "SELECT i.id, i.pmc_id, l.id, l.kind, l.email, i.expires_at, i.asked_for"  # noqa: S608
@@ -293,7 +344,10 @@ def _open_invite(conn: psycopg.Connection[Any], token: str, lock: bool) -> Any:
         " WHERE i.token_hash = %s AND i.accepted_at IS NULL AND i.expires_at > now()"
         " AND l.disabled_at IS NULL"
         " AND NOT EXISTS (SELECT 1 FROM trust_invites AS n WHERE n.login_id = i.login_id"
-        "   AND n.created_at > i.created_at)" + (" FOR UPDATE OF i" if lock else ""),
+        "   AND n.created_at > i.created_at)"
+        # One made before the login was last brought back stays dead (U-010).
+        " AND NOT EXISTS (SELECT 1 FROM trust_login_enablings AS b WHERE b.login_id = i.login_id"
+        "   AND b.created_at > i.created_at)" + (" FOR UPDATE OF i" if lock else ""),
         (digest(token),),
     )
     if row is None:
@@ -335,6 +389,20 @@ def names(conn: psycopg.Connection[Any], login_id: UUID) -> tuple[str, str]:
         (login_id,),
     )
     return name, pmc_name
+
+
+def replaces(conn: psycopg.Connection[Any], token: str) -> Replaced | None:
+    """Whose sign-in accepting this invite replaces: its login's person, when the login signs in
+    today (a password, or a host's link). None for a login nobody signs in with yet."""
+    _, pmc_id, login_id, kind, email, _, _ = _open_invite(conn, token, lock=False)
+    if not in_use(conn, login_id):
+        return None
+    person = _one(
+        conn,
+        "SELECT coalesce(staff_id, owner_id, tenant_id) FROM trust_logins WHERE id = %s",
+        (login_id,),
+    )[0]
+    return Replaced(pmc_id, kind, person, email)
 
 
 def view_invite(conn: psycopg.Connection[Any], token: str) -> InviteView:
@@ -454,7 +522,9 @@ def sign_in(
         "SELECT l.id, l.kind, s.password_hash, s.totp_secret, s.totp_confirmed_at,"
         " s.totp_last_step, s.failed_sign_ins, s.locked_until > now()"
         " FROM trust_logins AS l JOIN trust_login_secrets AS s ON s.login_id = l.id"
-        " WHERE l.pmc_id = %s AND l.email = %s AND l.disabled_at IS NULL FOR UPDATE OF s",
+        " WHERE l.pmc_id = %s AND l.email = %s AND l.disabled_at IS NULL"
+        # A login brought back signs in once a new invite is accepted, never by its old password.
+        " AND trust_login_in_use(l.id) FOR UPDATE OF s",
         (pmc_id, normalize_email(email)),
     )
     if row is None:
@@ -654,7 +724,7 @@ def sign_out(conn: psycopg.Connection[Any], token: str) -> None:
 
 
 def disable_login(conn: psycopg.Connection[Any], pmc_id: UUID, login_id: UUID) -> None:
-    """No more sign-ins, and every session ends."""
+    """No more sign-ins, and every session ends. An admin may bring it back (enable_login)."""
     done = conn.execute(
         "UPDATE trust_logins SET disabled_at = now()"
         " WHERE pmc_id = %s AND id = %s AND disabled_at IS NULL",
@@ -666,3 +736,29 @@ def disable_login(conn: psycopg.Connection[Any], pmc_id: UUID, login_id: UUID) -
         "UPDATE trust_sessions SET ended_at = now() WHERE login_id = %s AND ended_at IS NULL",
         (login_id,),
     )
+
+
+def enable_login(
+    conn: psycopg.Connection[Any], pmc_id: UUID, login_id: UUID, staff_id: UUID, reason: str
+) -> None:
+    """An admin brings a disabled login back, saying why (U-010): it takes a new invite, which is
+    how the person signs in again; its sessions stay ended and its old password stays dead. The
+    database checks the admin and that it is disabled."""
+    reason = " ".join(reason.split())
+    if not reason:
+        raise Refused("say why this login comes back")
+    found = _one(
+        conn,
+        "SELECT disabled_at FROM trust_logins WHERE pmc_id = %s AND id = %s",
+        (pmc_id, login_id),
+    )
+    if found is None:
+        raise NotFound(f"no login {login_id} in this PMC")
+    if found[0] is None:
+        raise Conflict("this login isn't disabled")
+    conn.execute(
+        "INSERT INTO trust_login_enablings (pmc_id, login_id, enabled_by, reason)"
+        " VALUES (%s, %s, %s, %s)",
+        (pmc_id, login_id, staff_id, reason[:500]),
+    )
+    conn.execute("UPDATE trust_logins SET disabled_at = NULL WHERE id = %s", (login_id,))

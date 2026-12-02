@@ -11,9 +11,11 @@ export type OnlinePayment = {
   tenant_fee: string;
   status: OnlineStatus;
 };
-// Why a tenant or owner can't pay online now: the company takes no payment online ("off"), or the
-// lease is on a payment hold ("paused"). The portal says it in its own words.
-export type WhyNot = "off" | "paused";
+// Why a tenant or owner can't pay online now: the company takes no payment online ("off"), the
+// lease is on a payment hold ("paused"), no Stripe account takes the payments of the trust bank
+// account its money goes to, or Stripe pays out to another bank account (docs/edge-cases.md
+// P-034, P-169). The portal says it in its own words: all but "paused" read as off.
+export type WhyNot = "off" | "paused" | "no stripe account" | "payout bank doesn't match";
 // The company's own words on how to pay it (Company setup, How to pay us), or what to do without.
 export const PAUSED = "Online payments are paused for this lease. Contact your property manager.";
 export const NO_HOW_TO_PAY = "Contact your property manager to pay.";
@@ -38,7 +40,11 @@ export type PaymentSettings = {
 };
 // Through Stripe Connect (src/pms/api/disputes.py): a card dispute's fee the company's fee account
 // can't cover yet, or a dispute won whose payment the books refuse for now (a payment hold).
-export type WaitingWhat = "payment" | "return" | "partner fee" | "fee refund" | "no word" | "dispute fee" | "dispute won";
+// A refund that succeeded (src/pms/api/refunds.py): not in the books yet, or the tenant's processing
+// fee of it the company's fee account can't give back yet.
+export type WaitingWhat =
+  | "payment" | "return" | "partner fee" | "fee refund" | "no word" | "dispute fee" | "dispute won"
+  | "refund" | "refund fee";
 export type Waiting = {
   payment_id: string;
   // A tenant's payment's lease, or the owner of an owner's payment (src/pms/api/owner_payments.py).
@@ -61,6 +67,11 @@ export type Waiting = {
   // A return its owners' accounts can't take: what they are short together, which the company may
   // cover from its own money, the owner owing it back (docs/edge-cases.md M-060).
   owner_short?: string | null;
+  // A return or a refund of more than the books still hold of the payment, its prepaid rent given
+  // back at move-out since: what they hold of it. Nothing covers it (docs/edge-cases.md P-181).
+  books_hold?: string | null;
+  // The refund waiting, for what "refund" and "refund fee".
+  refund_id?: string | null;
 };
 
 export const PAYMENT_SETTINGS = "/api/payments/settings";
@@ -95,9 +106,18 @@ export function payable(text: string): boolean {
   return /^\d{1,6}(\.\d{1,2})?$/.test(text.trim()) && /[1-9]/.test(text);
 }
 
+// Why a return or a refund can't be booked at all: the books hold less of the payment than it gives
+// back (docs/edge-cases.md P-181).
+function booksHoldLine(item: Waiting): string {
+  return `the books hold only ${money(item.books_hold ?? "0")} of this ${money(item.amount)} payment,`
+    + " as the rest of its prepaid rent went back to the tenant or was used since";
+}
+
 // What waits for staff, in words.
 export function waitingLine(item: Waiting): string {
   const owners = item.owner_id !== null;
+  if (item.what === "return" && item.books_hold) return `Came back, not undone yet: ${booksHoldLine(item)}`;
+  if (item.what === "refund" && item.books_hold) return `Refunded to the tenant, not in the books yet: ${booksHoldLine(item)}`;
   switch (item.what) {
     case "payment":
       if (item.choose_account.length > 0) {
@@ -120,6 +140,12 @@ export function waitingLine(item: Waiting): string {
       return owners
         ? "The dispute was won and the money came back, not in the owner's account yet: the books refused it"
         : "The dispute was won and the money came back, not on the lease yet: the lease is on a payment hold, or the books refused it";
+    case "refund":
+      return owners
+        ? "Refunded to the owner, not taken out of their account yet: it holds too little"
+        : "Refunded to the tenant, not in the books yet: the owner's account holds too little";
+    case "refund fee":
+      return `The tenant's ${money(item.company_owes)} processing fee was refunded; the company's fee account holds ${money(item.company_holds)}`;
     case "no word":
       return `Started online ${usDate(item.started_on ?? null)}, and the payments partner hasn't said since whether the bank paid:`
         + " look it up there. Its report brings it into the books; don't record it by hand.";
@@ -136,6 +162,8 @@ export type OwnerAccount = {
   reserve: string;
   // What brings the account back up to its reserve: "0.00" when it holds that much.
   short: string;
+  // Why money can't go into it online now (its trust bank account takes none), or null.
+  why_not?: WhyNot | null;
 };
 export type OwnerPayment = { id: string; started_at: string; property: string; amount: string; status: OnlineStatus };
 export type OwnerPayView = {
