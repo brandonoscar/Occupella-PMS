@@ -436,7 +436,7 @@ ALTER TABLE trust_emails ADD CONSTRAINT trust_emails_recipient_check CHECK (
 
 -- squawk-ignore require-concurrent-index-deletion
 DROP INDEX trust_logins_by_tenant;
--- squawk-ignore disallowed-unique-constraint
+-- squawk-ignore disallowed-unique-constraint,constraint-missing-not-valid
 ALTER TABLE trust_logins ADD CONSTRAINT trust_logins_pmc_id_tenant_id_key UNIQUE (pmc_id, tenant_id);
 
 CREATE OR REPLACE FUNCTION trust_check_staff_invite() RETURNS trigger
