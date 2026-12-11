@@ -27,7 +27,7 @@ RUN go mod init build \
         github.com/andybalholm/brotli@v1.2.7 golang.org/x/net@v0.62.0 \
     && go build -o /go/bin/dbmate github.com/amacneil/dbmate/v2
 
-FROM mirror.gcr.io/library/python:3.11-slim@sha256:673719e071ecf27434fd2635bbd8d00f49f4fdd81f243143438a42ced8bedf60
+FROM mirror.gcr.io/library/python:3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
 
 COPY --from=dbmate /go/bin/dbmate /usr/local/bin/dbmate
 # The base image's Debian packages with their security fixes since it was published: Grype
