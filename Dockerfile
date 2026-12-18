@@ -4,7 +4,7 @@
 # (python -m pms.admin) and serves the API and the portal on port 8000 (python -m pms.api).
 
 # The portal (frontend/), built in the pinned Node image; only its static files go on.
-FROM mirror.gcr.io/library/node:22.22.0-slim@sha256:dd9d21971ec4395903fa6143c2b9267d048ae01ca6d3ea96f16cb30df6187d94 AS portal
+FROM mirror.gcr.io/library/node:26.15.1-slim@sha256:733cc443cf6497f7bbaa3e522c0367f36a806b53713eae68cbc28bfbc5e8849b AS portal
 WORKDIR /portal
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci --no-audit --no-fund
